@@ -90,7 +90,9 @@ constexpr std::uint32_t kThinkingTimeoutMs = 15000;
 // so finish_speaking() can't fire on its own). Long enough to cover the
 // worst legitimate reply length we've seen, short enough to unstick the
 // avatar inside a single user-noticeable pause. See GitHub issue #2.
-constexpr std::uint32_t kSpeakingTimeoutMs = 30000;
+// Long stories + refill pauses easily exceed 30 s; only a true hang should
+// trip this.
+constexpr std::uint32_t kSpeakingTimeoutMs = 180000;
 
 // Local half-duplex state machine. Distinct from conv::ConversationState
 // (which tracks the protocol) because we hold "Speaking" until the speaker
