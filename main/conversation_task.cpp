@@ -64,7 +64,12 @@ constexpr int kSpeakerChannel = 0;
 // Streaming playback: start speaking once this many ms of reply audio has
 // been buffered, rather than waiting for the whole reply. Jitter margin
 // against network hiccups. Scaled to actual speaker_sample_rate_ at use.
-constexpr std::uint32_t kJitterBufferMs = 300;
+// Gemini 4 Live streams audio slightly slower than real time (measured
+// ~0.77x on AtomS3R), so a 300 ms pre-roll drained within a second or two and
+// playback stuttered. 1.2 s pre-roll + a 600 ms refill pause on underrun turns
+// many micro-gaps into at most a few short pauses.
+constexpr std::uint32_t kJitterBufferMs = 1200;
+constexpr std::uint32_t kRebufferMs = 600;
 
 // Mic / speaker I2S handoff settle time (matches the existing audio code).
 constexpr TickType_t kI2sSettle = pdMS_TO_TICKS(20);
@@ -223,6 +228,7 @@ public:
         }
         mic_chunk_samples_ = mic_sample_rate_ * 40 / 1000;        // 40 ms per chunk
         jitter_buffer_samples_ = speaker_sample_rate_ * kJitterBufferMs / 1000u;
+        rebuffer_samples_ = speaker_sample_rate_ * kRebufferMs / 1000u;
     }
 
     void run()
@@ -594,7 +600,14 @@ private:
         spk_queue_.record(static_cast<float>(M5.Speaker.isPlaying(kSpeakerChannel)));
         pcm_lag_samples_.record(static_cast<float>(assistant_pcm_.size() - seg_pos_));
 
-        while (seg_pos_ < assistant_pcm_.size() &&
+        // Underrun recovery: while refilling, hold off queuing until enough
+        // audio is buffered again (or the reply is complete).
+        if (rebuffering_ &&
+            (audio_complete_ || assistant_pcm_.size() - seg_pos_ >= rebuffer_samples_)) {
+            rebuffering_ = false;
+        }
+
+        while (!rebuffering_ && seg_pos_ < assistant_pcm_.size() &&
                M5.Speaker.isPlaying(kSpeakerChannel) < kSegmentBuffers - 1) {
             const std::size_t n = std::min(kSegmentSamples, assistant_pcm_.size() - seg_pos_);
             std::memcpy(seg_buf_[seg_next_], assistant_pcm_.data() + seg_pos_, n * sizeof(std::int16_t));
@@ -611,6 +624,14 @@ private:
                     static_cast<float>(now_us() - pending_chunks_.front().recv_us) / 1000.0f);
                 pending_chunks_.pop_front();
             }
+        }
+
+        // Ran dry mid-reply: speaker idle, nothing left to queue, more audio
+        // still coming -> pause and refill instead of playing crumbs.
+        if (!rebuffering_ && !audio_complete_ && seg_pos_ >= assistant_pcm_.size() &&
+            M5.Speaker.isPlaying(kSpeakerChannel) == 0) {
+            rebuffering_ = true;
+            ++underruns_;
         }
 
         update_mouth();
@@ -684,6 +705,8 @@ private:
         vTaskDelay(kI2sSettle);
         seg_pos_ = 0;
         seg_next_ = 0;
+        rebuffering_ = false;
+        underruns_ = 0;
         playback_start_ms_ = now_ms();
         playback_start_us_ = now_us();
         set_local(Local::Speaking);
@@ -724,6 +747,7 @@ private:
 
     void finish_speaking()
     {
+        ESP_LOGI(kTag, "playback underruns (refill pauses) this reply: %u", underruns_);
         M5.Speaker.end();
         vTaskDelay(kI2sSettle);
         state_.face.mouth_open.store(0.0f, std::memory_order_relaxed);
@@ -1144,6 +1168,9 @@ private:
     std::uint32_t speaker_sample_rate_{8000};
     std::size_t mic_chunk_samples_{320};
     std::size_t jitter_buffer_samples_{2400};
+    std::size_t rebuffer_samples_{14400};
+    bool rebuffering_{false};
+    unsigned underruns_{0};
 
     Local local_{Local::Init};
     std::uint32_t thinking_since_ms_{0};
