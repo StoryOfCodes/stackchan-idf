@@ -82,6 +82,11 @@ void event_handler(void* /*arg*/, esp_event_base_t base, int32_t id, void* data)
         if (id == WIFI_EVENT_STA_START) {
             esp_wifi_connect();
         } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+            if (data != nullptr) {
+                const auto* ev = static_cast<const wifi_event_sta_disconnected_t*>(data);
+                ESP_LOGW(kTag, "disconnect reason=%u rssi=%d", static_cast<unsigned>(ev->reason),
+                         static_cast<int>(ev->rssi));
+            }
             g_connected.store(false, std::memory_order_release);
             config::notify_wifi_connected(false);
             wifi_config::notify_wifi_connected(false);
@@ -119,6 +124,12 @@ void event_handler(void* /*arg*/, esp_event_base_t base, int32_t id, void* data)
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const auto* event = static_cast<ip_event_got_ip_t*>(data);
         ESP_LOGI(kTag, "got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        wifi_ap_record_t ap{};
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            ESP_LOGI(kTag, "AP bssid=%02x:%02x:%02x:%02x:%02x:%02x ch=%u rssi=%d dBm",
+                     ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5],
+                     static_cast<unsigned>(ap.primary), static_cast<int>(ap.rssi));
+        }
         g_connected.store(true, std::memory_order_release);
         config::notify_wifi_connected(true);
 
@@ -220,6 +231,12 @@ void wifi_start(const config::DeviceConfig& cfg)
                  cfg.wifi_ssid.c_str(), sizeof(sta_cfg.sta.ssid) - 1);
     std::strncpy(reinterpret_cast<char*>(sta_cfg.sta.password),
                  cfg.wifi_password.c_str(), sizeof(sta_cfg.sta.password) - 1);
+    // Scan every channel and join the STRONGEST access point with this SSID
+    // (mesh / extender setups share one name). The IDF default (fast scan)
+    // joins whichever AP answers first, often a far one -> choppy audio.
+    sta_cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    sta_cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    sta_cfg.sta.threshold.rssi = -127;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
