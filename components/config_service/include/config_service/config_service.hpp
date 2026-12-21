@@ -156,6 +156,11 @@ struct DeviceConfig {
     // Settable over Wi-Fi; applied after the Apply reboot.
     std::string gemini_model;
     std::string gemini_voice;
+    // Conversation playback buffering (ms). prebuffer = audio collected before
+    // the reply starts playing; refill = pause length when the stream runs dry
+    // mid-reply. Bigger = smoother but later start. Applied after reboot.
+    std::uint16_t prebuffer_ms = 1200;
+    std::uint16_t refill_ms = 600;
     // Extra HTTP headers attached to the conversation API's WebSocket upgrade
     // (all providers), e.g. a Cloudflare Access service token in front of a
     // proxied endpoint. Newline-separated "Name: value" lines. Settable over Wi-Fi.

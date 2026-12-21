@@ -504,6 +504,8 @@ esp_err_t handle_status_get(httpd_req_t* req)
     body += "\"system_prompt\":\"" + escape_json(cfg.system_prompt) + "\",";
     body += "\"gemini_model\":\"" + escape_json(cfg.gemini_model) + "\",";
     body += "\"gemini_voice\":\"" + escape_json(cfg.gemini_voice) + "\",";
+    body += "\"prebuffer_ms\":" + std::to_string(cfg.prebuffer_ms) + ",";
+    body += "\"refill_ms\":" + std::to_string(cfg.refill_ms) + ",";
     body += "\"conv_extra_headers\":\"" + escape_json(cfg.conv_extra_headers) + "\",";
     body += "\"battery_mv\":" + std::to_string(bat_mv) + ",";
     body += "\"battery_ma\":" + std::to_string(bat_ma) + ",";

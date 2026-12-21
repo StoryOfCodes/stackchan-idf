@@ -35,6 +35,9 @@ struct ConversationTaskArgs {
     // Gemini Live model code / prebuilt voice name. Empty -> firmware default.
     const char* gemini_model = "";
     const char* gemini_voice = "";
+    // Playback buffering (ms); see DeviceConfig::prebuffer_ms / refill_ms.
+    std::uint16_t prebuffer_ms = 1200;
+    std::uint16_t refill_ms = 600;
     // Extra HTTP headers for the conversation WebSocket upgrade (e.g. a
     // Cloudflare Access service token). Newline-separated "Name: value" lines.
     const char* extra_headers = "";

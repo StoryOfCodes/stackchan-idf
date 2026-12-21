@@ -902,6 +902,8 @@ extern "C" void app_main()
         .system_prompt = cfg.system_prompt.c_str(),
         .gemini_model = cfg.gemini_model.c_str(),
         .gemini_voice = cfg.gemini_voice.c_str(),
+        .prebuffer_ms = cfg.prebuffer_ms,
+        .refill_ms = cfg.refill_ms,
         .extra_headers = cfg.conv_extra_headers.c_str(),
         .seg_buf = g_conv_seg_buf};
 #else

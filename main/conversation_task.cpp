@@ -205,6 +205,7 @@ public:
                 board::Si12tTouch* touch, const char* xiaozhi_url, const char* xiaozhi_token,
                 const char* system_prompt, const char* extra_headers,
                 const char* gemini_model, const char* gemini_voice,
+                std::uint16_t prebuffer_ms, std::uint16_t refill_ms,
                 const std::array<std::int16_t*, kSegmentBuffers>& seg_buf)
         : state_{state}, api_key_{api_key != nullptr ? api_key : ""},
           provider_{provider}, touch_{touch},
@@ -214,6 +215,8 @@ public:
           extra_headers_{extra_headers != nullptr ? extra_headers : ""},
           gemini_model_{gemini_model != nullptr ? gemini_model : ""},
           gemini_voice_{gemini_voice != nullptr ? gemini_voice : ""},
+          prebuffer_ms_{prebuffer_ms},
+          refill_ms_{refill_ms},
           seg_buf_{seg_buf}
     {
         // Per-provider audio rates. The OpenAI client further compands its
@@ -227,8 +230,10 @@ public:
             speaker_sample_rate_ = 8000;
         }
         mic_chunk_samples_ = mic_sample_rate_ * 40 / 1000;        // 40 ms per chunk
-        jitter_buffer_samples_ = speaker_sample_rate_ * kJitterBufferMs / 1000u;
-        rebuffer_samples_ = speaker_sample_rate_ * kRebufferMs / 1000u;
+        jitter_buffer_samples_ = std::max<std::size_t>(1, speaker_sample_rate_ * prebuffer_ms_ / 1000u);
+        rebuffer_samples_ = std::max<std::size_t>(1, speaker_sample_rate_ * refill_ms_ / 1000u);
+        ESP_LOGI(kTag, "playback buffering: prebuffer=%u ms refill=%u ms",
+                 static_cast<unsigned>(prebuffer_ms_), static_cast<unsigned>(refill_ms_));
     }
 
     void run()
@@ -1159,6 +1164,8 @@ private:
     std::string extra_headers_;
     std::string gemini_model_; // user override (empty -> kDefaultGeminiModel)
     std::string gemini_voice_; // user override (empty -> kDefaultGeminiVoice)
+    std::uint32_t prebuffer_ms_{kJitterBufferMs};
+    std::uint32_t refill_ms_{kRebufferMs};
     conv::ConversationConfig config_{};
     std::unique_ptr<conv::ConversationService> client_;
     QueueHandle_t event_queue_{nullptr};
@@ -1229,6 +1236,7 @@ void conversation_task_entry(void* arg)
     auto* coordinator = new Coordinator(*args.state, args.api_key, args.provider, args.touch,
                                         args.xiaozhi_url, args.xiaozhi_token, args.system_prompt,
                                         args.extra_headers, args.gemini_model, args.gemini_voice,
+                                        args.prebuffer_ms, args.refill_ms,
                                         args.seg_buf);
     coordinator->run();
     // run() only returns by deleting the task; keep the object alive regardless.
