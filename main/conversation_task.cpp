@@ -70,6 +70,14 @@ constexpr int kSpeakerChannel = 0;
 // many micro-gaps into at most a few short pauses.
 constexpr std::uint32_t kJitterBufferMs = 1200;
 constexpr std::uint32_t kRebufferMs = 600;
+// Word-boundary pausing: when less than kLowWaterMs of unqueued reply audio
+// is left (and more is still streaming), look for a quiet gap between words
+// in it and stop queuing there, so the refill pause lands between words
+// instead of chopping one. A gap = >= kGapMinMs of 10 ms windows whose mean
+// |sample| is below an adaptive threshold.
+constexpr std::uint32_t kLowWaterMs = 450;
+constexpr std::uint32_t kGapWindowMs = 10;
+constexpr std::uint32_t kGapMinMs = 40;
 
 // Mic / speaker I2S handoff settle time (matches the existing audio code).
 constexpr TickType_t kI2sSettle = pdMS_TO_TICKS(20);
@@ -612,9 +620,21 @@ private:
             rebuffering_ = false;
         }
 
-        while (!rebuffering_ && seg_pos_ < assistant_pcm_.size() &&
+        // Word-boundary pausing (see kLowWaterMs).
+        if (!rebuffering_ && !audio_complete_) {
+            const std::size_t remaining = assistant_pcm_.size() - seg_pos_;
+            const std::size_t low = speaker_sample_rate_ * kLowWaterMs / 1000u;
+            if (stop_at_ == 0 && remaining < low) {
+                stop_at_ = find_last_gap(seg_pos_, assistant_pcm_.size());
+            } else if (stop_at_ != 0 && remaining >= 2 * low) {
+                stop_at_ = 0; // stream caught up again — no pause needed
+            }
+        }
+        const std::size_t queue_limit = stop_at_ != 0 ? stop_at_ : assistant_pcm_.size();
+
+        while (!rebuffering_ && seg_pos_ < queue_limit &&
                M5.Speaker.isPlaying(kSpeakerChannel) < kSegmentBuffers - 1) {
-            const std::size_t n = std::min(kSegmentSamples, assistant_pcm_.size() - seg_pos_);
+            const std::size_t n = std::min(kSegmentSamples, queue_limit - seg_pos_);
             std::memcpy(seg_buf_[seg_next_], assistant_pcm_.data() + seg_pos_, n * sizeof(std::int16_t));
             M5.Speaker.playRaw(seg_buf_[seg_next_], n, speaker_sample_rate_, /*stereo=*/false,
                                /*repeat=*/1, kSpeakerChannel, /*stop_current_sound=*/false);
@@ -631,8 +651,17 @@ private:
             }
         }
 
-        // Ran dry mid-reply: speaker idle, nothing left to queue, more audio
-        // still coming -> pause and refill instead of playing crumbs.
+        // Reached the chosen word gap: everything before it is queued, pause
+        // here and refill.
+        if (stop_at_ != 0 && seg_pos_ >= stop_at_) {
+            stop_at_ = 0;
+            if (!audio_complete_) {
+                rebuffering_ = true;
+                ++gap_pauses_;
+            }
+        }
+        // Ran dry mid-reply with no gap found: speaker idle, nothing left to
+        // queue, more audio still coming -> pause and refill.
         if (!rebuffering_ && !audio_complete_ && seg_pos_ >= assistant_pcm_.size() &&
             M5.Speaker.isPlaying(kSpeakerChannel) == 0) {
             rebuffering_ = true;
@@ -649,6 +678,36 @@ private:
         } else {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
+    }
+
+    // Returns the sample index in the middle of the LAST quiet gap (>= kGapMinMs)
+    // inside [begin, end) of assistant_pcm_, or 0 if none. Threshold adapts to
+    // the loudness of that stretch so quiet and loud voices both work.
+    std::size_t find_last_gap(std::size_t begin, std::size_t end) const
+    {
+        const std::size_t win = std::max<std::size_t>(1, speaker_sample_rate_ * kGapWindowMs / 1000u);
+        const std::size_t need = kGapMinMs / kGapWindowMs;
+        if (end <= begin || end - begin < win * (need + 1)) return 0;
+        const std::size_t nwin = (end - begin) / win;
+        std::int64_t total = 0;
+        for (std::size_t i = begin; i < begin + nwin * win; ++i) total += std::abs(static_cast<int>(assistant_pcm_[i]));
+        const std::int64_t avg = total / static_cast<std::int64_t>(nwin * win);
+        const std::int64_t thr = std::max<std::int64_t>(250, avg * 15 / 100);
+        std::size_t run = 0;
+        for (std::size_t w = nwin; w-- > 0;) {
+            const std::size_t s0 = begin + w * win;
+            std::int64_t sum = 0;
+            for (std::size_t i = s0; i < s0 + win; ++i) sum += std::abs(static_cast<int>(assistant_pcm_[i]));
+            if (sum / static_cast<std::int64_t>(win) < thr) {
+                if (++run >= need) {
+                    // Gap spans windows [w, w+run); cut in its middle.
+                    return s0 + (run * win) / 2;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        return 0;
     }
 
     void barge_in()
@@ -712,6 +771,8 @@ private:
         seg_next_ = 0;
         rebuffering_ = false;
         underruns_ = 0;
+        gap_pauses_ = 0;
+        stop_at_ = 0;
         playback_start_ms_ = now_ms();
         playback_start_us_ = now_us();
         set_local(Local::Speaking);
@@ -752,7 +813,8 @@ private:
 
     void finish_speaking()
     {
-        ESP_LOGI(kTag, "playback underruns (refill pauses) this reply: %u", underruns_);
+        ESP_LOGI(kTag, "playback pauses this reply: between-words=%u  mid-word(underrun)=%u",
+                 gap_pauses_, underruns_);
         M5.Speaker.end();
         vTaskDelay(kI2sSettle);
         state_.face.mouth_open.store(0.0f, std::memory_order_relaxed);
@@ -1178,6 +1240,8 @@ private:
     std::size_t rebuffer_samples_{14400};
     bool rebuffering_{false};
     unsigned underruns_{0};
+    unsigned gap_pauses_{0};
+    std::size_t stop_at_{0}; // 0 = no word-gap stop pending
 
     Local local_{Local::Init};
     std::uint32_t thinking_since_ms_{0};
