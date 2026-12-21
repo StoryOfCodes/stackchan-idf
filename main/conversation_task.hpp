@@ -32,6 +32,9 @@ struct ConversationTaskArgs {
     // Conversation system prompt / persona (OpenAI / Gemini). Empty → built-in
     // default. Ignored by XiaoZhi (its server owns the persona).
     const char* system_prompt = "";
+    // Gemini Live model code / prebuilt voice name. Empty -> firmware default.
+    const char* gemini_model = "";
+    const char* gemini_voice = "";
     // Extra HTTP headers for the conversation WebSocket upgrade (e.g. a
     // Cloudflare Access service token). Newline-separated "Name: value" lines.
     const char* extra_headers = "";

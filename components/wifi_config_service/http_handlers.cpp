@@ -502,6 +502,8 @@ esp_err_t handle_status_get(httpd_req_t* req)
     body += "\"servo_limits\":\"" + escape_json(cfg.servo_limits_json) + "\",";
     body += "\"lt_config\":\"" + escape_json(cfg.lt_config_json) + "\",";
     body += "\"system_prompt\":\"" + escape_json(cfg.system_prompt) + "\",";
+    body += "\"gemini_model\":\"" + escape_json(cfg.gemini_model) + "\",";
+    body += "\"gemini_voice\":\"" + escape_json(cfg.gemini_voice) + "\",";
     body += "\"conv_extra_headers\":\"" + escape_json(cfg.conv_extra_headers) + "\",";
     body += "\"battery_mv\":" + std::to_string(bat_mv) + ",";
     body += "\"battery_ma\":" + std::to_string(bat_ma) + ",";
@@ -821,6 +823,32 @@ esp_err_t handle_system_prompt_post(httpd_req_t* req)
     if (read_body_str(req, body, kMaxSystemPrompt) != ESP_OK) return ESP_OK;
     xSemaphoreTake(g_mutex, portMAX_DELAY);
     g_staging.set_str("system-prompt", std::move(body));
+    xSemaphoreGive(g_mutex);
+    return send_empty(req);
+}
+
+// Gemini Live model / prebuilt voice name. Short identifiers; empty resets
+// to the firmware default.
+constexpr std::size_t kMaxGeminiIdent = 64;
+
+esp_err_t handle_gemini_model_post(httpd_req_t* req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    std::string body;
+    if (read_body_str(req, body, kMaxGeminiIdent) != ESP_OK) return ESP_OK;
+    xSemaphoreTake(g_mutex, portMAX_DELAY);
+    g_staging.set_str("gemini-model", std::move(body));
+    xSemaphoreGive(g_mutex);
+    return send_empty(req);
+}
+
+esp_err_t handle_gemini_voice_post(httpd_req_t* req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    std::string body;
+    if (read_body_str(req, body, kMaxGeminiIdent) != ESP_OK) return ESP_OK;
+    xSemaphoreTake(g_mutex, portMAX_DELAY);
+    g_staging.set_str("gemini-voice", std::move(body));
     xSemaphoreGive(g_mutex);
     return send_empty(req);
 }
@@ -2122,6 +2150,8 @@ void register_handlers(httpd_handle_t server, const config::DeviceConfig& curren
     add(server, "/api/servo-limits",    HTTP_POST, handle_servo_limits_post);
     add(server, "/api/servo-range-mode", HTTP_POST, handle_servo_range_mode_post);
     add(server, "/api/system-prompt",   HTTP_POST, handle_system_prompt_post);
+    add(server, "/api/gemini-model",    HTTP_POST, handle_gemini_model_post);
+    add(server, "/api/gemini-voice",    HTTP_POST, handle_gemini_voice_post);
     add(server, "/api/conv-headers",     HTTP_POST, handle_conv_headers_post);
     add(server, "/api/settings",        HTTP_GET,  handle_settings_get);
     add(server, "/api/settings",        HTTP_POST, handle_settings_post);

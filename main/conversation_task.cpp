@@ -199,6 +199,7 @@ public:
     Coordinator(SharedState& state, const char* api_key, config::Provider provider,
                 board::Si12tTouch* touch, const char* xiaozhi_url, const char* xiaozhi_token,
                 const char* system_prompt, const char* extra_headers,
+                const char* gemini_model, const char* gemini_voice,
                 const std::array<std::int16_t*, kSegmentBuffers>& seg_buf)
         : state_{state}, api_key_{api_key != nullptr ? api_key : ""},
           provider_{provider}, touch_{touch},
@@ -206,6 +207,8 @@ public:
           xiaozhi_token_{xiaozhi_token != nullptr ? xiaozhi_token : ""},
           system_prompt_{system_prompt != nullptr ? system_prompt : ""},
           extra_headers_{extra_headers != nullptr ? extra_headers : ""},
+          gemini_model_{gemini_model != nullptr ? gemini_model : ""},
+          gemini_voice_{gemini_voice != nullptr ? gemini_voice : ""},
           seg_buf_{seg_buf}
     {
         // Per-provider audio rates. The OpenAI client further compands its
@@ -376,8 +379,13 @@ private:
             // "models/..."; the client prepends that for us when missing.
             // gemini-2.0-flash-live-001 was deprecated; the native-audio
             // preview is what's actually live on the Developer API right now.
-            cfg.model = "gemini-2.5-flash-native-audio-preview-12-2025";
-            cfg.voice = "Aoede"; // pre-built voice name; OK to leave empty
+            // Both are user-settable over Wi-Fi (gemini-model / gemini-voice);
+            // empty falls back to the defaults below.
+            constexpr const char* kDefaultGeminiModel = "gemini-4-live";
+            constexpr const char* kDefaultGeminiVoice = "Puck";
+            cfg.model = gemini_model_.empty() ? kDefaultGeminiModel : gemini_model_;
+            cfg.voice = gemini_voice_.empty() ? kDefaultGeminiVoice : gemini_voice_;
+            ESP_LOGI(kTag, "Gemini Live model=%s voice=%s", cfg.model.c_str(), cfg.voice.c_str());
         } else {
             cfg.model = CONFIG_STACKCHAN_OPENAI_REALTIME_MODEL;
             cfg.voice = CONFIG_STACKCHAN_OPENAI_VOICE;
@@ -1125,6 +1133,8 @@ private:
     std::string xiaozhi_token_;
     std::string system_prompt_;
     std::string extra_headers_;
+    std::string gemini_model_; // user override (empty -> kDefaultGeminiModel)
+    std::string gemini_voice_; // user override (empty -> kDefaultGeminiVoice)
     conv::ConversationConfig config_{};
     std::unique_ptr<conv::ConversationService> client_;
     QueueHandle_t event_queue_{nullptr};
@@ -1191,7 +1201,8 @@ void conversation_task_entry(void* arg)
     auto& args = *static_cast<ConversationTaskArgs*>(arg);
     auto* coordinator = new Coordinator(*args.state, args.api_key, args.provider, args.touch,
                                         args.xiaozhi_url, args.xiaozhi_token, args.system_prompt,
-                                        args.extra_headers, args.seg_buf);
+                                        args.extra_headers, args.gemini_model, args.gemini_voice,
+                                        args.seg_buf);
     coordinator->run();
     // run() only returns by deleting the task; keep the object alive regardless.
     vTaskDelete(nullptr);

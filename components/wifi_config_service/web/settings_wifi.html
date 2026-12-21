@@ -790,6 +790,29 @@
                 placeholder="空欄にすると組み込みの既定プロンプトを使用します"></textarea>
       <p class="hint">OpenAI / Gemini の会話に使う指示文。XiaoZhi はサーバー側の人格を使うため無視されます。保存後の再起動で反映されます。</p>
 
+      <label for="gemini-model">Gemini model / モデル</label>
+      <input type="text" id="gemini-model" maxlength="64" list="gemini-model-list" placeholder="gemini-4-live (default)">
+      <datalist id="gemini-model-list">
+        <option value="gemini-4-live">
+        <option value="gemini-3.8-live">
+        <option value="gemini-2.5-flash-native-audio-preview-12-2025">
+      </datalist>
+      <p class="hint">Gemini Live model code from AI Studio. Empty = gemini-4-live. Applied after Apply/reboot.</p>
+
+      <label for="gemini-voice">Gemini voice / 声</label>
+      <input type="text" id="gemini-voice" maxlength="64" list="gemini-voice-list" placeholder="Puck (default)">
+      <datalist id="gemini-voice-list">
+        <option value="Puck">
+        <option value="Fenrir">
+        <option value="Charon">
+        <option value="Kore">
+        <option value="Leda">
+        <option value="Aoede">
+        <option value="Zephyr">
+        <option value="Orus">
+      </datalist>
+      <p class="hint">Prebuilt voice name (Puck = upbeat, Fenrir = excitable, Aoede = calm). Empty = Puck. Applied after Apply/reboot.</p>
+
       <label for="conv-headers">追加 HTTP ヘッダ (会話 API)</label>
       <textarea id="conv-headers" rows="3" maxlength="1024"
                 style="width:100%;box-sizing:border-box;font-size:0.8rem;padding:0.4rem;border:1px solid #ccc;border-radius:4px;white-space:pre-wrap;font-family:monospace"
@@ -1616,6 +1639,10 @@ async function refresh() {
     $('xiaozhi-url').value = s.xiaozhi_url || '';
     $('system-prompt').value = s.system_prompt || '';
     $('system-prompt').dataset.initial = s.system_prompt || '';
+    $('gemini-model').value = s.gemini_model || '';
+    $('gemini-model').dataset.initial = s.gemini_model || '';
+    $('gemini-voice').value = s.gemini_voice || '';
+    $('gemini-voice').dataset.initial = s.gemini_voice || '';
     $('conv-headers').value = s.conv_extra_headers || '';
     $('conv-headers').dataset.initial = s.conv_extra_headers || '';
 
@@ -1740,6 +1767,11 @@ async function apply() {
     const sysPrompt = $('system-prompt').value;
     if (sysPrompt !== ($('system-prompt').dataset.initial ?? '')) {
       await postText('/api/system-prompt', sysPrompt);                        log('システムプロンプト送信', 'ok');
+    }
+    for (const [dom, route, label] of [['gemini-model', '/api/gemini-model', 'Gemini model'],
+                                       ['gemini-voice', '/api/gemini-voice', 'Gemini voice']]) {
+      const v = $(dom).value.trim();
+      if (v !== ($(dom).dataset.initial ?? '')) { await postText(route, v); log(label + ' sent', 'ok'); }
     }
     const convHeaders = $('conv-headers').value;
     if (convHeaders !== ($('conv-headers').dataset.initial ?? '')) {
@@ -2165,6 +2197,7 @@ const BADGE_FIELDS = {
   'openai-enabled':'openai-enabled', 'rtp-enabled':'rtp-enabled',
   'jtts-idle-enabled':'jtts-idle-enabled', 'auth-password':'auth-password',
   'mcp-token':'mcp-token', 'system-prompt':'system-prompt', 'mic-lip-agc':'mic-lip-agc',
+  'gemini-model':'gemini-model', 'gemini-voice':'gemini-voice',
 };
 async function stampRebootBadges() {
   let reboot;

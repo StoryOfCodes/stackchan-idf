@@ -151,6 +151,11 @@ struct DeviceConfig {
     // (XiaoZhi's server owns its own persona, so it's ignored there). Empty →
     // the firmware's built-in default instructions. Settable over Wi-Fi.
     std::string system_prompt;
+    // Gemini Live model code (e.g. "gemini-4-live") and prebuilt voice name
+    // (e.g. "Puck"). Empty -> firmware defaults (see main/conversation_task.cpp).
+    // Settable over Wi-Fi; applied after the Apply reboot.
+    std::string gemini_model;
+    std::string gemini_voice;
     // Extra HTTP headers attached to the conversation API's WebSocket upgrade
     // (all providers), e.g. a Cloudflare Access service token in front of a
     // proxied endpoint. Newline-separated "Name: value" lines. Settable over Wi-Fi.

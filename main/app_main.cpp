@@ -900,6 +900,8 @@ extern "C" void app_main()
         .state = g_state, .api_key = api_key, .provider = cfg.provider, .touch = head_touch,
         .xiaozhi_url = xiaozhi_url, .xiaozhi_token = xiaozhi_token,
         .system_prompt = cfg.system_prompt.c_str(),
+        .gemini_model = cfg.gemini_model.c_str(),
+        .gemini_voice = cfg.gemini_voice.c_str(),
         .extra_headers = cfg.conv_extra_headers.c_str(),
         .seg_buf = g_conv_seg_buf};
 #else
