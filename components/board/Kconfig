@@ -71,4 +71,11 @@ menu "Stack-chan board"
 
     endif # STACKCHAN_CAMERA_ENABLED
 
+    config STACKCHAN_ATOM_NEKOMIMI_LED
+        bool "Drive nekomimi LEDs on AtomS3R + ECHO BASE (GPIO38)"
+        default n
+        help
+            GPIO38 is shared with the I2C bus of the audio codec. With this
+            enabled, replies can occasionally play without sound.
+
 endmenu

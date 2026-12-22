@@ -47,6 +47,14 @@ public:
         if (kind_ == BoardKind::StopWatch) {
             return;
         }
+#if !CONFIG_STACKCHAN_ATOM_NEKOMIMI_LED
+        // On AtomS3R + ECHO BASE the strip's GPIO38 is also the SDA line of the
+        // ES8311 codec / amplifier expander. Refreshing the strip steals the
+        // pin mid-write, and a lost amplifier-enable leaves a reply silent.
+        if (kind_ == BoardKind::AtomNyan) {
+            return;
+        }
+#endif
         const int gpio = (kind_ == BoardKind::AtomNyan)
                              ? NekomimiLedStrip::kDataGpioAtomNyan
                              : NekomimiLedStrip::kDataGpioCoreS3;

@@ -376,6 +376,12 @@ public:
     // in normal use.
     std::atomic<bool> i2c_quiesce{false};
 
+    // AtomS3R: M5Unified reaches the codec by switching the internal I2C
+    // controller to other pins while the speaker / mic is turned on or off.
+    // Hold this around those calls and around periodic In_I2C reads (IMU), so
+    // that neither side loses a transfer.
+    std::mutex codec_i2c_mutex;
+
     // Cooperative I2S handoff for BLE audio streaming. CoreS3 shares the
     // I2S_NUM_1 bus between mic + speaker, so audio_stream_sink can't just
     // grab the speaker while the conv-task is mid-listening (mic_task would

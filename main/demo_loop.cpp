@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 
 #include <M5Unified.h>
 #include <esp_log.h>
@@ -243,7 +244,11 @@ constexpr const char* kTag = "stackchan";
         // when the user can't see the avatar on a wrist-worn device).
         if (now_ms >= next_shake_ms) {
             float ax = 0, ay = 0, az = 0;
-            if (M5.Imu.getAccel(&ax, &ay, &az)) {
+            // Skip this poll while the codec is being switched.
+            std::unique_lock i2c_lock{g_state->codec_i2c_mutex, std::try_to_lock};
+            const bool have_accel = i2c_lock.owns_lock() && M5.Imu.getAccel(&ax, &ay, &az);
+            if (i2c_lock.owns_lock()) i2c_lock.unlock();
+            if (have_accel) {
                 const float mag = std::sqrt(ax * ax + ay * ay + az * az);
                 if (mag >= kShakeThresholdG) {
                     next_shake_ms = now_ms + kShakeCooldownMs;

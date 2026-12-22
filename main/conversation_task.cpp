@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -996,9 +997,90 @@ private:
         return out;
     }
 
+    struct CodecReg {
+        std::uint8_t addr, reg, value;
+    };
+    static constexpr std::uint8_t kEs8311 = 0x18;
+    static constexpr std::uint8_t kAmpExpander = 0x43;
+    // The registers without which there is no sound / no mic signal; values as
+    // written by M5Unified's atomic_echo callbacks.
+    static constexpr CodecReg kSpeakerOnRegs[] = {
+        {kEs8311, 0x0D, 0x01}, {kEs8311, 0x12, 0x00}, {kEs8311, 0x13, 0x10},
+        {kEs8311, 0x32, 0xFF}, {kAmpExpander, 0x05, 0xFF},
+    };
+    static constexpr CodecReg kMicOnRegs[] = {
+        {kEs8311, 0x0D, 0x01}, {kEs8311, 0x0E, 0x02}, {kEs8311, 0x14, 0x10}, {kEs8311, 0x17, 0xFF},
+    };
+
+    // M5Unified ignores failed codec writes, and a lost one means a silent
+    // reply or a deaf mic. Read the registers back. Caller holds codec_i2c_mutex.
+    static bool codec_regs_ok(std::span<const CodecReg> regs, const char* what)
+    {
+        if (M5.getBoard() != m5::board_t::board_M5AtomS3R) return true;
+        bool ok = true;
+        m5gfx::i2c::i2c_temporary_switcher_t pins(1, GPIO_NUM_38, GPIO_NUM_39);
+        for (const auto& r : regs) {
+            std::uint8_t v = 0;
+            const bool read = m5::In_I2C.readRegister(r.addr, r.reg, &v, 1, 100'000);
+            if (!read || v != r.value) {
+                ESP_LOGW(kTag, "codec %s: 0x%02x reg 0x%02x = 0x%02x, expected 0x%02x%s", what,
+                         r.addr, r.reg, v, r.value, read ? "" : " (read failed)");
+                ok = false;
+            }
+        }
+        pins.restore();
+        return ok;
+    }
+
+    static constexpr int kCodecTries = 3;
+
+    void speaker_on()
+    {
+        std::lock_guard lock{state_.codec_i2c_mutex};
+        for (int i = 1; i <= kCodecTries; ++i) {
+            M5.Speaker.begin();
+            if (codec_regs_ok(kSpeakerOnRegs, "speaker")) {
+                if (i > 1) ESP_LOGW(kTag, "speaker on after %d tries", i);
+                return;
+            }
+            if (i < kCodecTries) M5.Speaker.end();
+        }
+        ESP_LOGE(kTag, "speaker codec not confirmed after %d tries", kCodecTries);
+    }
+
+    void speaker_off()
+    {
+        std::lock_guard lock{state_.codec_i2c_mutex};
+        M5.Speaker.end();
+    }
+
+    void mic_on()
+    {
+        std::lock_guard lock{state_.codec_i2c_mutex};
+        // record() restarts the mic if the rate differs; set it up front.
+        auto cfg = M5.Mic.config();
+        cfg.sample_rate = mic_sample_rate_;
+        M5.Mic.config(cfg);
+        for (int i = 1; i <= kCodecTries; ++i) {
+            M5.Mic.begin();
+            if (codec_regs_ok(kMicOnRegs, "mic")) {
+                if (i > 1) ESP_LOGW(kTag, "mic on after %d tries", i);
+                return;
+            }
+            if (i < kCodecTries) M5.Mic.end();
+        }
+        ESP_LOGE(kTag, "mic codec not confirmed after %d tries", kCodecTries);
+    }
+
+    void mic_off()
+    {
+        std::lock_guard lock{state_.codec_i2c_mutex};
+        M5.Mic.end();
+    }
+
     void enter_listening()
     {
-        M5.Speaker.end();
+        speaker_off();
         vTaskDelay(kI2sSettle);
         state_.face.mouth_open.store(0.0f, std::memory_order_relaxed);
         // Safety net: log_playback_metrics already cleared these on
@@ -1015,6 +1097,7 @@ private:
         // Drop any barge-in tap that arrived during the just-finished turn so it
         // can't immediately re-trigger now that we're listening again.
         state_.barge_in_request.store(false, std::memory_order_relaxed);
+        mic_on();
         // Prime the 2-deep mic queue.
         M5.Mic.record(mic_buf_[0].data(), mic_buf_[0].size(), mic_sample_rate_, /*stereo=*/false);
         M5.Mic.record(mic_buf_[1].data(), mic_buf_[1].size(), mic_sample_rate_, /*stereo=*/false);
@@ -1027,8 +1110,9 @@ private:
     // shorter than the jitter buffer) — assistant_pcm_ may still be growing.
     void start_speaking()
     {
-        M5.Mic.end();
+        mic_off();
         vTaskDelay(kI2sSettle);
+        speaker_on();
         seg_pos_ = 0;
         dropped_samples_ = 0;
         seg_next_ = 0;
@@ -1081,7 +1165,7 @@ private:
                  static_cast<unsigned>(assistant_pcm_.capacity() * sizeof(std::int16_t) / 1024));
         ESP_LOGI(kTag, "playback pauses this reply: between-words=%u  mid-word(underrun)=%u",
                  gap_pauses_, underruns_);
-        M5.Speaker.end();
+        speaker_off();
         vTaskDelay(kI2sSettle);
         state_.face.mouth_open.store(0.0f, std::memory_order_relaxed);
         log_playback_metrics();
@@ -1443,8 +1527,9 @@ private:
         // I2S handoff: mic → speaker. We may be in Listening (mic primed) or
         // Thinking (mic primed but not being drained); either way the bus
         // needs to belong to the speaker before playRaw.
-        M5.Mic.end();
+        mic_off();
         vTaskDelay(kI2sSettle);
+        speaker_on();
 
         // Pre-compute peak envelope so the avatar mouth opens in sync with the
         // utterance even though we're not running the normal service_playback.
