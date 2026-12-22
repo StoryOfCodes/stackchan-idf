@@ -88,6 +88,14 @@ Open JTalk / pyopenjtalk を使います (firmware には含みません)。
 | esptool-js (`docs/esptool.js`) | Apache-2.0 | © Espressif Systems |
 | pako (esptool-js に同梱) | MIT AND Zlib | © 2014-2017 Vitaly Puzrin, Andrey Tupitsin |
 
+### DejaVu Sans — Bitstream Vera / DejaVu license
+
+`components/avatar/dejavu_latin_13.hpp` is a 13 px bitmap of U+0020..U+017F
+generated from DejaVu Sans by `tools/fonts/make_latin_font.py`.
+Copyright (c) 2003 by Bitstream, Inc. (Bitstream Vera is a trademark of
+Bitstream, Inc.); DejaVu changes are in the public domain.
+Full text: <https://dejavu-fonts.github.io/License.html>
+
 ---
 
 各ライセンスの全文は上記リンク先、および各コンポーネントの LICENSE / COPYING

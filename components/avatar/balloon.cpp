@@ -3,7 +3,11 @@
 
 #include "balloon.hpp"
 
+#include <algorithm>
+#include <string>
+
 #include "balloon_layout.hpp"
+#include "dejavu_latin_13.hpp"
 
 namespace stackchan::avatar::internal {
 
@@ -23,6 +27,14 @@ constexpr std::int16_t kSmallPanelH = 22; // for 12-px font
 
 } // namespace
 
+// True when every character is below U+0180, i.e. covered by kDejaVuLatin.
+// Those are exactly the UTF-8 lead bytes up to 0xC5.
+static bool is_latin(const std::string& text)
+{
+    return std::all_of(text.begin(), text.end(),
+                       [](char c) { return static_cast<unsigned char>(c) <= 0xC5; });
+}
+
 void draw_balloon(RichCanvas& canvas, DrawContext& ctx)
 {
     if (!ctx.balloon_text.has_value()) {
@@ -39,7 +51,11 @@ void draw_balloon(RichCanvas& canvas, DrawContext& ctx)
     const std::int16_t canvas_w = static_cast<std::int16_t>(canvas.width());
     const std::int16_t canvas_h = static_cast<std::int16_t>(canvas.height());
     const bool small_panel = canvas_h <= kSmallPanelHeightThreshold;
-    const auto* font = small_panel ? &fonts::lgfxJapanGothic_12 : &fonts::lgfxJapanGothic_24;
+    const lgfx::IFont* font = &fonts::lgfxJapanGothic_24;
+    if (small_panel) {
+        // The Japanese font lacks Latin Extended-A (e.g. Lithuanian letters).
+        font = is_latin(text) ? static_cast<const lgfx::IFont*>(&kDejaVuLatin) : &fonts::lgfxJapanGothic_12;
+    }
     const std::int16_t panel_h = small_panel ? kSmallPanelH : kBigPanelH;
     const std::int16_t panel_x = kMargin;
     const std::int16_t panel_w = canvas_w - kMargin * 2;

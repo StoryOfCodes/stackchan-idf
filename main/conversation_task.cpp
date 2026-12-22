@@ -698,6 +698,7 @@ private:
             }
         }
         drop_played_audio();
+        show_due_caption();
 
         // Reached the chosen word gap: everything before it is queued, pause
         // here and refill.
@@ -785,6 +786,95 @@ private:
             }
         }
         return 0;
+    }
+
+    // ---- captions: the reply's text, shown while the matching audio plays ---
+
+    struct Caption {
+        std::size_t start; // reply sample at which the text begins
+        std::string text;
+    };
+    static constexpr std::size_t kCaptionChars = 40; // split longer sentences at a space
+    static constexpr std::uint32_t kCaptionMsPerChar = 75;
+
+    static std::size_t utf8_length(std::string_view s)
+    {
+        return static_cast<std::size_t>(
+            std::count_if(s.begin(), s.end(), [](char c) { return (c & 0xC0) != 0x80; }));
+    }
+
+    // Typographic quotes / dashes / ellipsis (U+2010..U+2026) -> ASCII, which
+    // every balloon font has.
+    static std::string fold_punctuation(std::string_view in)
+    {
+        std::string out;
+        for (std::size_t i = 0; i < in.size(); ++i) {
+            if (i + 2 < in.size() && in[i] == '\xE2' && in[i + 1] == '\x80') {
+                const auto c = static_cast<unsigned char>(in[i + 2]);
+                const char* r = nullptr;
+                if (c >= 0x90 && c <= 0x95) r = "-";
+                else if (c >= 0x98 && c <= 0x9B) r = "'";
+                else if (c >= 0x9C && c <= 0x9F) r = "\"";
+                else if (c == 0xA6) r = "...";
+                if (r != nullptr) {
+                    out += r;
+                    i += 2;
+                    continue;
+                }
+            }
+            out += in[i];
+        }
+        return out;
+    }
+
+    void add_caption_text(std::string_view delta)
+    {
+        if (delta.empty()) return;
+        if (caption_buf_.empty()) caption_start_ = dropped_samples_ + assistant_pcm_.size();
+        caption_buf_ += delta;
+        const auto last = caption_buf_.find_last_not_of(" \n\"");
+        if (last == std::string::npos) return;
+        const char end = caption_buf_[last];
+        if (end == '.' || end == '!' || end == '?') {
+            flush_caption();
+        } else if (utf8_length(caption_buf_) >= kCaptionChars) {
+            // Split before the newest word: it may still be growing.
+            const auto cut = caption_buf_.find_last_of(' ', last);
+            if (cut == std::string::npos || cut == 0) return;
+            std::string rest = caption_buf_.substr(cut + 1);
+            caption_buf_.resize(cut);
+            flush_caption();
+            caption_start_ = dropped_samples_ + assistant_pcm_.size();
+            caption_buf_ = std::move(rest);
+        }
+    }
+
+    void flush_caption()
+    {
+        const auto first = caption_buf_.find_first_not_of(" \n");
+        if (first != std::string::npos) {
+            captions_.push_back({caption_start_, fold_punctuation(caption_buf_.substr(first))});
+        }
+        caption_buf_.clear();
+    }
+
+    void clear_captions()
+    {
+        captions_.clear();
+        caption_buf_.clear();
+    }
+
+    void show_due_caption()
+    {
+        const std::size_t pos = dropped_samples_ + seg_pos_;
+        // When catching up, skip to the newest caption that is due.
+        while (captions_.size() > 1 && captions_[1].start <= pos) captions_.pop_front();
+        if (captions_.empty() || captions_.front().start > pos) return;
+        // Scroll at speaking pace; the next caption replaces this one anyway.
+        const auto hold = std::max<std::uint32_t>(
+            1500, static_cast<std::uint32_t>(utf8_length(captions_.front().text)) * kCaptionMsPerChar);
+        state_.set_balloon_text(captions_.front().text, hold);
+        captions_.pop_front();
     }
 
     void barge_in()
@@ -1093,6 +1183,7 @@ private:
         // reallocating the PSRAM buffer as the reply grows.
         assistant_pcm_.reserve(speaker_sample_rate_ * 20); // ~20 s headroom
         assistant_text_.clear();
+        clear_captions();
         audio_complete_ = false;
         // Drop any barge-in tap that arrived during the just-finished turn so it
         // can't immediately re-trigger now that we're listening again.
@@ -1160,6 +1251,7 @@ private:
 
     void finish_speaking()
     {
+        ESP_LOGI(kTag, "assistant: %s", assistant_text_.c_str());
         ESP_LOGI(kTag, "reply length %.1f s, buffer capacity %u KB",
                  static_cast<double>(dropped_samples_ + seg_pos_) / speaker_sample_rate_,
                  static_cast<unsigned>(assistant_pcm_.capacity() * sizeof(std::int16_t) / 1024));
@@ -1291,13 +1383,21 @@ private:
 
         case conv::ConversationEventType::UserTranscript:
             ESP_LOGI(kTag, "user: %s", ev.text.c_str());
+            // A new question: drop text left over from an interrupted reply.
+            if (local_ == Local::Listening) {
+                clear_captions();
+                assistant_text_.clear();
+            }
             if (!ev.text.empty()) {
-                state_.set_balloon_text(ev.text, /*hold_ms=*/2500);
+                state_.set_balloon_text(fold_punctuation(ev.text), /*hold_ms=*/2500);
             }
             break;
 
         case conv::ConversationEventType::AssistantTextDelta:
             assistant_text_ += ev.text;
+            // Gemini never sends AssistantTextDone; caption the reply as it
+            // is spoken instead.
+            if (provider_ == config::Provider::Gemini) add_caption_text(ev.text);
             break;
 
         case conv::ConversationEventType::AssistantTextDone:
@@ -1336,6 +1436,7 @@ private:
 
         case conv::ConversationEventType::AssistantAudioDone:
             audio_complete_ = true;
+            flush_caption();
             // Reply shorter than the jitter buffer — it never tripped the
             // streaming start, so begin playback now.
             if (local_ == Local::Thinking && !assistant_pcm_.empty()) {
@@ -1656,6 +1757,9 @@ private:
     std::uint32_t last_progress_ms_{0}; // last chunk received or segment queued while speaking
     std::int64_t playback_start_us_{0};
     std::string assistant_text_;
+    std::string caption_buf_;      // caption still being received
+    std::size_t caption_start_{0};
+    std::deque<Caption> captions_; // complete, waiting for their audio
 
     // Consecutive transport-failure count for exponential reconnect backoff.
     // Bumped on every recover_after_error(/*from_failure=*/true) and reset
