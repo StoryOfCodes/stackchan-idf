@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 
 #include "conversation/xiaozhi_client.hpp"
+#include "conversation/json.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -11,7 +12,6 @@
 #include <utility>
 #include <vector>
 
-#include <cJSON.h>
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -30,6 +30,8 @@
 #include "ws_extra_headers.hpp"
 
 namespace stackchan::conversation {
+
+using namespace ArduinoJson;
 
 namespace {
 
@@ -119,9 +121,13 @@ public:
         cfg.crt_bundle_attach = esp_crt_bundle_attach; // used only for wss://
         cfg.headers = headers_.c_str();
         cfg.buffer_size = 8192;
-        // The WS event task runs the Opus *decode* for downlink audio, which is
-        // also stack-hungry — give it well above esp_websocket_client's default.
-        cfg.task_stack = 16384;
+        // The WS event task only parses control JSON and copies audio frames
+        // onto audio_rx_queue_; Opus decode (stack-hungry) runs in the
+        // xiaozhi_rx task whose stack lives in PSRAM. esp_websocket_client
+        // allocates this stack from internal RAM, and the 16 KiB it used to
+        // be was the single biggest reason wss:// ran out of DMA-capable RAM
+        // ("esp-aes: Failed to allocate memory" on every first audio send).
+        cfg.task_stack = 6144;
         cfg.task_prio = 5;
         cfg.disable_auto_reconnect = true;
         cfg.network_timeout_ms = 10000;
@@ -171,6 +177,22 @@ public:
         if (xTaskCreatePinnedToCoreWithCaps(&Impl::sender_trampoline, "xiaozhi_tx",
                                             kSenderTaskStack, this, kSenderTaskPrio,
                                             &sender_task_, kSenderTaskCore,
+                                            MALLOC_CAP_SPIRAM) != pdPASS) {
+            teardown();
+            return tl::unexpected{ConversationError::TransportInit};
+        }
+
+        // Downlink: WS task → audio_rx_queue_ → xiaozhi_rx (Opus decode +
+        // resample, PSRAM stack) → AssistantAudioChunk events.
+        audio_rx_queue_ = xQueueCreate(kRxQueueLen, sizeof(RxFrame*));
+        if (audio_rx_queue_ == nullptr) {
+            teardown();
+            return tl::unexpected{ConversationError::OutOfMemory};
+        }
+        decoder_should_exit_.store(false, std::memory_order_relaxed);
+        if (xTaskCreatePinnedToCoreWithCaps(&Impl::decoder_trampoline, "xiaozhi_rx",
+                                            kDecoderTaskStack, this, kSenderTaskPrio,
+                                            &decoder_task_, kSenderTaskCore,
                                             MALLOC_CAP_SPIRAM) != pdPASS) {
             teardown();
             return tl::unexpected{ConversationError::TransportInit};
@@ -229,27 +251,63 @@ public:
         return {};
     }
 
-    tl::expected<void, ConversationError> submit_tool_result(std::string_view /*call_id*/,
-                                                             std::string_view /*output_json*/)
+    tl::expected<void, ConversationError> submit_tool_result(std::string_view call_id, std::string_view output_json)
     {
-        // v1 carries no MCP / custom tools, so there is no result to return.
-        return {};
+        // JSON-RPC result for a tools/call: MCP CallToolResult with one text
+        // content block (the server hands content[0].text to its LLM).
+        if (client_ == nullptr || !esp_websocket_client_is_connected(client_)) {
+            return tl::unexpected{ConversationError::NotConnected};
+        }
+        auto doc = make_json_doc();
+        doc["type"] = "mcp";
+        if (!session_id_.empty()) doc["session_id"] = session_id_;
+        JsonObject payload = doc["payload"].to<JsonObject>();
+        payload["jsonrpc"] = "2.0";
+        payload["id"] = std::strtod(std::string{call_id}.c_str(), nullptr);
+        JsonObject result = payload["result"].to<JsonObject>();
+        JsonObject block = result["content"].to<JsonArray>().add<JsonObject>();
+        block["type"] = "text";
+        block["text"] = output_json;
+        result["isError"] = false;
+        std::lock_guard lock{send_mutex_};
+        return send_json_locked(doc) ? tl::expected<void, ConversationError>{}
+                                     : tl::unexpected{ConversationError::SendFailed};
+    }
+
+    tl::expected<void, ConversationError> push_text(std::string_view text)
+    {
+        // listen/detect with text: the server treats it as a recognised user
+        // utterance (no audio) and runs the LLM on it. Used to hand a
+        // delegated agent's answer back into the conversation.
+        if (client_ == nullptr || !esp_websocket_client_is_connected(client_) || !hello_received_) {
+            return tl::unexpected{ConversationError::NotConnected};
+        }
+        auto doc = make_json_doc();
+        doc["type"] = "listen";
+        if (!session_id_.empty()) doc["session_id"] = session_id_;
+        doc["state"] = "detect";
+        doc["text"] = text;
+        std::lock_guard lock{send_mutex_};
+        return send_json_locked(doc) ? tl::expected<void, ConversationError>{}
+                                     : tl::unexpected{ConversationError::SendFailed};
     }
 
     tl::expected<void, ConversationError> cancel_response()
     {
         // Barge-in: ask the server to abandon the in-progress reply.
-        cJSON* root = cJSON_CreateObject();
-        cJSON_AddStringToObject(root, "type", "abort");
-        cJSON_AddStringToObject(root, "reason", "wake_word_detected");
-        if (!session_id_.empty()) {
-            cJSON_AddStringToObject(root, "session_id", session_id_.c_str());
+        auto doc = make_json_doc();
+        doc["type"] = "abort";
+        doc["reason"] = "wake_word_detected";
+        if (!session_id_.empty()) doc["session_id"] = session_id_;
+        // Resync locally too: if the server never answers with `tts stop`
+        // (e.g. its reply pipeline threw), push_audio() would keep dropping
+        // mic chunks forever while the task believes it is listening.
+        if (state_.load(std::memory_order_relaxed) == ConversationState::Speaking) {
+            set_state(ConversationState::Listening);
         }
         std::lock_guard lock{send_mutex_};
-        const bool ok = send_json_locked(root);
-        cJSON_Delete(root);
-        return ok ? tl::expected<void, ConversationError>{}
-                  : tl::unexpected{ConversationError::SendFailed};
+        return send_json_locked(doc) ? tl::expected<void, ConversationError>{}
+                                     : tl::unexpected{ConversationError::SendFailed};
     }
 
     ConversationState state() const { return state_.load(std::memory_order_relaxed); }
@@ -281,6 +339,24 @@ private:
 
     void teardown()
     {
+        if (decoder_task_ != nullptr) {
+            decoder_should_exit_.store(true, std::memory_order_release);
+            RxFrame* sentinel = nullptr;
+            xQueueSend(audio_rx_queue_, &sentinel, 0);
+            for (int i = 0; i < 200; ++i) {
+                if (eTaskGetState(decoder_task_) == eDeleted) break;
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            decoder_task_ = nullptr;
+        }
+        if (audio_rx_queue_ != nullptr) {
+            RxFrame* f = nullptr;
+            while (xQueueReceive(audio_rx_queue_, &f, 0) == pdTRUE) {
+                if (f != nullptr) heap_caps_free(f);
+            }
+            vQueueDelete(audio_rx_queue_);
+            audio_rx_queue_ = nullptr;
+        }
         if (sender_task_ != nullptr) {
             sender_should_exit_.store(true, std::memory_order_release);
             AudioChunk* sentinel = nullptr;
@@ -390,8 +466,17 @@ private:
 
     // ---- codec -------------------------------------------------------------
 
+    static void log_heap(const char* where)
+    {
+        ESP_LOGI(kTag, "heap@%s: INT free=%u largest=%u DMA largest=%u", where,
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)));
+    }
+
     bool open_encoder()
     {
+        log_heap("before opus enc");
         esp_opus_enc_config_t ecfg = ESP_OPUS_ENC_CONFIG_DEFAULT();
         ecfg.sample_rate = kUplinkSampleRate;
         ecfg.channel = ESP_AUDIO_MONO;
@@ -404,6 +489,7 @@ private:
             ESP_LOGE(kTag, "esp_opus_enc_open failed");
             return false;
         }
+        log_heap("after opus enc");
         int in_size = 0, out_size = 0;
         if (esp_opus_enc_get_frame_size(encoder_, &in_size, &out_size) != ESP_AUDIO_ERR_OK) {
             ESP_LOGE(kTag, "esp_opus_enc_get_frame_size failed");
@@ -420,6 +506,7 @@ private:
     // event task once the server hello announces its TTS sample rate.
     bool open_decoder(std::uint32_t rate)
     {
+        std::lock_guard lock{decoder_mutex_};
         if (decoder_ != nullptr) {
             esp_opus_dec_close(decoder_);
             decoder_ = nullptr;
@@ -429,6 +516,7 @@ private:
         dcfg.channel = ESP_AUDIO_MONO;
         dcfg.frame_duration = ESP_OPUS_DEC_FRAME_DURATION_60_MS;
         dcfg.self_delimited = false;
+        log_heap("before opus dec");
         if (esp_opus_dec_open(&dcfg, sizeof(dcfg), &decoder_) != ESP_AUDIO_ERR_OK ||
             decoder_ == nullptr) {
             ESP_LOGE(kTag, "esp_opus_dec_open(%u) failed", static_cast<unsigned>(rate));
@@ -513,23 +601,25 @@ private:
         if (rx_len_ < total || total == 0) return; // wait for the rest of a fragmented frame
 
         if (rx_op_code_ == 0x02) {
-            handle_audio_frame(rx_buffer_, rx_len_);
+            enqueue_audio_frame(rx_buffer_, rx_len_);
         } else {
-            parse_control(reinterpret_cast<const char*>(rx_buffer_), rx_len_);
+            parse_control(reinterpret_cast<char*>(rx_buffer_), rx_len_);
         }
         rx_len_ = 0;
     }
 
     // ---- outbound ----------------------------------------------------------
 
-    bool send_json_locked(cJSON* root)
+    bool send_json_locked(const JsonDocument& doc)
     {
         // send_mutex_ must be held by the caller.
         if (client_ == nullptr || !esp_websocket_client_is_connected(client_)) return false;
-        char* str = cJSON_PrintUnformatted(root);
-        if (str == nullptr) return false;
-        const int rc = esp_websocket_client_send_text(client_, str, std::strlen(str), kSendTimeout);
-        cJSON_free(str);
+        // Serialise straight into one PSRAM buffer (cJSON used to malloc the
+        // whole text in internal RAM, which starved the TLS layer's DMA
+        // allocations right after a reconnect).
+        PsramBytes text = json_to_psram(doc);
+        if (text.data == nullptr || text.len == 0) return false;
+        const int rc = esp_websocket_client_send_text(client_, text.data, static_cast<int>(text.len), kSendTimeout);
         // rc==0 means the poll_write timed out (nothing sent). Serialized JSON
         // is always non-empty here, so only rc>0 is a real success — treating 0
         // as success would silently drop control messages and hang the turn.
@@ -538,22 +628,34 @@ private:
 
     void send_hello()
     {
-        cJSON* root = cJSON_CreateObject();
-        cJSON_AddStringToObject(root, "type", "hello");
-        cJSON_AddNumberToObject(root, "version", 1);
-        cJSON_AddStringToObject(root, "transport", "websocket");
-        cJSON* features = cJSON_AddObjectToObject(root, "features");
-        cJSON_AddBoolToObject(features, "mcp", false);
-        cJSON* ap = cJSON_AddObjectToObject(root, "audio_params");
-        cJSON_AddStringToObject(ap, "format", "opus");
-        cJSON_AddNumberToObject(ap, "sample_rate", kUplinkSampleRate);
-        cJSON_AddNumberToObject(ap, "channels", 1);
-        cJSON_AddNumberToObject(ap, "frame_duration", kUplinkFrameMs);
+        auto doc = make_json_doc();
+        doc["type"] = "hello";
+        doc["version"] = 1;
+        doc["transport"] = "websocket";
+        // MCP: the device acts as an MCP server over this socket. The
+        // xiaozhi server sends initialize / tools/list / tools/call as
+        // {"type":"mcp","payload":<JSON-RPC>} and we answer in kind, so its
+        // LLM can drive our tools (expression, head pose, time, memory,
+        // timer, ask_agent) just like OpenAI / Gemini do natively.
+        doc["features"]["mcp"] = true;
+        // Without this the server pushes `llm.emotion = "happy"` at the start of
+        // every reply (its default when the text has no emoji), which overrides
+        // whatever set_expression just chose. We drive the face via MCP tools.
+        doc["features"]["emoji"] = false;
+        // stackchan-idf extension (not in the official protocol): carry the
+        // firmware's system prompt so our forked server can use it as this
+        // connection's persona instead of its config.yaml prompt. The
+        // official server ignores unknown hello fields.
+        if (!config_.instructions.empty()) doc["system_prompt"] = config_.instructions;
+        JsonObject ap = doc["audio_params"].to<JsonObject>();
+        ap["format"] = "opus";
+        ap["sample_rate"] = kUplinkSampleRate;
+        ap["channels"] = 1;
+        ap["frame_duration"] = kUplinkFrameMs;
         {
             std::lock_guard lock{send_mutex_};
-            (void)send_json_locked(root);
+            (void)send_json_locked(doc);
         }
-        cJSON_Delete(root);
         ESP_LOGI(kTag, "hello sent");
     }
 
@@ -563,30 +665,24 @@ private:
     // treats a mid-session stop as a barge-in and aborts its own TTS.
     void send_listen_start()
     {
-        cJSON* root = cJSON_CreateObject();
-        if (!session_id_.empty()) {
-            cJSON_AddStringToObject(root, "session_id", session_id_.c_str());
-        }
-        cJSON_AddStringToObject(root, "type", "listen");
-        cJSON_AddStringToObject(root, "state", "start");
-        cJSON_AddStringToObject(root, "mode", "auto"); // server-side VAD
+        auto doc = make_json_doc();
+        if (!session_id_.empty()) doc["session_id"] = session_id_;
+        doc["type"] = "listen";
+        doc["state"] = "start";
+        doc["mode"] = "auto"; // server-side VAD
         {
             std::lock_guard lock{send_mutex_};
-            (void)send_json_locked(root);
+            (void)send_json_locked(doc);
         }
-        cJSON_Delete(root);
         ESP_LOGI(kTag, "listen start (mode=auto)");
     }
 
     // ---- inbound: JSON control --------------------------------------------
 
-    static const char* json_str(const cJSON* obj, const char* key)
-    {
-        const cJSON* v = cJSON_GetObjectItemCaseSensitive(obj, key);
-        return cJSON_IsString(v) ? v->valuestring : nullptr;
-    }
-
-    void parse_control(const char* json, std::size_t len)
+    // `json` is parsed in place (zero-copy: strings are unescaped inside the
+    // rx buffer and the document only points at them), so it must stay alive
+    // and writable for the duration of the call. rx_buffer_ satisfies both.
+    void parse_control(char* json, std::size_t len)
     {
         if (rx_log_count_ < 8) {
             const std::size_t snip = std::min<std::size_t>(len, 384);
@@ -594,57 +690,154 @@ private:
                      static_cast<int>(snip), json, snip < len ? "…" : "");
             ++rx_log_count_;
         }
-        cJSON* root = cJSON_ParseWithLength(json, len);
-        if (root == nullptr) {
-            ESP_LOGW(kTag, "json parse failed");
+        auto doc = make_json_doc();
+        const DeserializationError err = deserializeJson(doc, json, len);
+        if (err) {
+            ESP_LOGW(kTag, "json parse failed: %s", err.c_str());
             return;
         }
-        const char* type = json_str(root, "type");
-        if (type == nullptr) {
-            cJSON_Delete(root);
-            return;
-        }
+        JsonObjectConst root = doc.as<JsonObjectConst>();
+        const char* type = root["type"].as<const char*>();
+        if (type == nullptr) return;
 
         if (std::strcmp(type, "hello") == 0) {
             handle_server_hello(root);
         } else if (std::strcmp(type, "stt") == 0) {
-            emit_text(ConversationEventType::UserTranscript, json_str(root, "text"));
+            // The server reuses the stt message to display "% <tool>" while
+            // it runs a tool; that's not the user's words, so keep it out of
+            // the transcript (the top-right badge already shows ツール実行中).
+            const char* text = root["text"].as<const char*>();
+            if (text != nullptr && text[0] == '%' && text[1] == ' ') {
+                ESP_LOGI(kTag, "server tool marker: %s", text);
+            } else {
+                emit_text(ConversationEventType::UserTranscript, text);
+            }
         } else if (std::strcmp(type, "llm") == 0) {
-            emit_text(ConversationEventType::AssistantEmotion, json_str(root, "emotion"));
+            emit_text(ConversationEventType::AssistantEmotion, root["emotion"].as<const char*>());
         } else if (std::strcmp(type, "tts") == 0) {
             handle_tts(root);
+        } else if (std::strcmp(type, "mcp") == 0) {
+            handle_mcp(root["payload"].as<JsonObjectConst>());
         } else if (std::strcmp(type, "system") == 0 || std::strcmp(type, "alert") == 0) {
-            ESP_LOGI(kTag, "server %s: %s", type,
-                     json_str(root, "message") ? json_str(root, "message") : "");
+            ESP_LOGI(kTag, "server %s: %s", type, root["message"] | "");
         }
-        cJSON_Delete(root);
     }
 
-    void handle_server_hello(const cJSON* root)
+    // ---- MCP (device = MCP server) -----------------------------------------
+
+    // Start an outbound {"type":"mcp","payload":{"jsonrpc":"2.0","id":<id>}}
+    // and return the payload object for the caller to fill in.
+    JsonObject begin_mcp_reply(JsonDocument& doc, JsonVariantConst id)
     {
-        if (const char* sid = json_str(root, "session_id")) {
+        doc["type"] = "mcp";
+        if (!session_id_.empty()) doc["session_id"] = session_id_;
+        JsonObject payload = doc["payload"].to<JsonObject>();
+        payload["jsonrpc"] = "2.0";
+        payload["id"] = id;
+        return payload;
+    }
+
+    void send_mcp(const JsonDocument& doc)
+    {
+        std::lock_guard lock{send_mutex_};
+        (void)send_json_locked(doc);
+    }
+
+    void handle_mcp(JsonObjectConst payload)
+    {
+        if (payload.isNull()) return;
+        const char* method = payload["method"].as<const char*>();
+        JsonVariantConst id = payload["id"];
+        if (method == nullptr) return;          // results / errors: nothing we wait for
+        if (id.isNull()) {                      // notification (e.g. notifications/initialized)
+            ESP_LOGD(kTag, "mcp notification %s", method);
+            return;
+        }
+        if (std::strcmp(method, "initialize") == 0) {
+            auto out = make_json_doc();
+            JsonObject result = begin_mcp_reply(out, id)["result"].to<JsonObject>();
+            result["protocolVersion"] = "2024-11-05";
+            result["capabilities"]["tools"].to<JsonObject>();
+            JsonObject info = result["serverInfo"].to<JsonObject>();
+            info["name"] = "stackchan-idf";
+            info["version"] = "1.0.0";
+            send_mcp(out);
+            ESP_LOGI(kTag, "mcp initialize answered (%u tools available)", static_cast<unsigned>(config_.tools.size()));
+        } else if (std::strcmp(method, "tools/list") == 0) {
+            auto out = make_json_doc();
+            JsonArray tools = begin_mcp_reply(out, id)["result"]["tools"].to<JsonArray>();
+            for (const auto& t : config_.tools) {
+                JsonObject tool = tools.add<JsonObject>();
+                tool["name"] = t.name;
+                tool["description"] = t.description;
+                // Parse the schema straight into the reply's own arena (the
+                // schema literals are static, so no copy is made of them).
+                JsonVariant schema = tool["inputSchema"].to<JsonVariant>();
+                if (deserializeJson(schema, t.parameters_json.c_str()) || !schema.is<JsonObjectConst>()) {
+                    JsonObject fallback = schema.to<JsonObject>();
+                    fallback["type"] = "object";
+                    fallback["properties"].to<JsonObject>();
+                }
+            }
+            send_mcp(out);
+            ESP_LOGI(kTag, "mcp tools/list answered (%u tools)", static_cast<unsigned>(config_.tools.size()));
+        } else if (std::strcmp(method, "tools/call") == 0) {
+            JsonObjectConst params = payload["params"].as<JsonObjectConst>();
+            const char* name = params["name"].as<const char*>();
+            if (name == nullptr) {
+                send_mcp_error(id, -32602, "missing tool name");
+                return;
+            }
+            JsonVariantConst args = params["arguments"];
+            ConversationEvent ev{};
+            ev.type = ConversationEventType::ToolCallRequested;
+            ev.tool_call = ToolCall{
+                .call_id = json_to_string(id),
+                .name = name,
+                .arguments_json = args.isNull() ? std::string{"{}"} : json_to_string(args),
+            };
+            emit(ev); // the conversation task answers via submit_tool_result
+        } else if (std::strcmp(method, "ping") == 0) {
+            auto out = make_json_doc();
+            begin_mcp_reply(out, id)["result"].to<JsonObject>();
+            send_mcp(out);
+        } else {
+            send_mcp_error(id, -32601, "method not found");
+        }
+    }
+
+    void send_mcp_error(JsonVariantConst id, int code, const char* message)
+    {
+        auto out = make_json_doc();
+        JsonObject err = begin_mcp_reply(out, id)["error"].to<JsonObject>();
+        err["code"] = code;
+        err["message"] = message;
+        send_mcp(out);
+    }
+
+    void handle_server_hello(JsonObjectConst root)
+    {
+        if (const char* sid = root["session_id"].as<const char*>()) {
             session_id_ = sid;
         }
         std::uint32_t rate = output_rate_;
-        if (const cJSON* ap = cJSON_GetObjectItemCaseSensitive(root, "audio_params")) {
-            const cJSON* sr = cJSON_GetObjectItemCaseSensitive(ap, "sample_rate");
-            if (cJSON_IsNumber(sr) && sr->valueint > 0) {
-                rate = static_cast<std::uint32_t>(sr->valueint);
-            }
+        if (const int sr = root["audio_params"]["sample_rate"] | 0; sr > 0) {
+            rate = static_cast<std::uint32_t>(sr);
         }
         if (!open_decoder(rate)) {
             emit_error(ConversationError::ProtocolError, "decoder open failed");
             return;
         }
         hello_received_ = true;
+        log_heap("session ready");
         send_listen_start();
         // Session is live — the conversation task starts listening.
         set_state(ConversationState::Listening);
     }
 
-    void handle_tts(const cJSON* root)
+    void handle_tts(JsonObjectConst root)
     {
-        const char* state = json_str(root, "state");
+        const char* state = root["state"].as<const char*>();
         if (state == nullptr) return;
 
         if (std::strcmp(state, "start") == 0) {
@@ -660,7 +853,7 @@ private:
             // to the running transcript (Delta) and immediately commit (Done) so
             // the balloon shows the reply progressively as it's spoken — the
             // conversation task only refreshes the balloon on AssistantTextDone.
-            const char* text = json_str(root, "text");
+            const char* text = root["text"].as<const char*>();
             if (text != nullptr && text[0] != '\0') {
                 emit_text(ConversationEventType::AssistantTextDelta, text);
                 emit_text(ConversationEventType::AssistantTextDone, nullptr);
@@ -674,8 +867,45 @@ private:
 
     // ---- inbound: Opus audio ----------------------------------------------
 
+    void enqueue_audio_frame(const std::uint8_t* opus, std::size_t len)
+    {
+        if (audio_rx_queue_ == nullptr || len == 0 || len > 0xFFFF) return;
+        auto* f = static_cast<RxFrame*>(heap_caps_malloc(sizeof(RxFrame) + len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (f == nullptr) return;
+        f->len = static_cast<std::uint16_t>(len);
+        std::memcpy(f->data, opus, len);
+        if (xQueueSend(audio_rx_queue_, &f, 0) != pdTRUE) {
+            // Decoder can't keep up — drop the oldest frame rather than stall
+            // the WS task (which would also delay control messages).
+            RxFrame* old = nullptr;
+            if (xQueueReceive(audio_rx_queue_, &old, 0) == pdTRUE && old != nullptr) heap_caps_free(old);
+            if (xQueueSend(audio_rx_queue_, &f, 0) != pdTRUE) heap_caps_free(f);
+        }
+    }
+
+    static void decoder_trampoline(void* arg)
+    {
+        static_cast<Impl*>(arg)->decoder_loop();
+        vTaskDeleteWithCaps(nullptr);
+    }
+
+    void decoder_loop()
+    {
+        RxFrame* f = nullptr;
+        while (!decoder_should_exit_.load(std::memory_order_acquire)) {
+            if (xQueueReceive(audio_rx_queue_, &f, portMAX_DELAY) != pdTRUE) continue;
+            if (f == nullptr) break; // sentinel from teardown
+            handle_audio_frame(f->data, f->len);
+            heap_caps_free(f);
+            f = nullptr;
+        }
+    }
+
     void handle_audio_frame(const std::uint8_t* opus, std::size_t len)
     {
+        // Runs on xiaozhi_rx; the WS task may re-open the decoder on a new
+        // server hello, hence the mutex.
+        std::lock_guard lock{decoder_mutex_};
         if (decoder_ == nullptr || len == 0) return;
 
         esp_audio_dec_in_raw_t raw{};
@@ -844,6 +1074,16 @@ private:
     std::uint8_t rx_op_code_{0};
 
     QueueHandle_t audio_tx_queue_{nullptr};
+    struct RxFrame {
+        std::uint16_t len;
+        std::uint8_t data[];
+    };
+    static constexpr UBaseType_t kRxQueueLen = 32;           // ~2 s of 60 ms frames
+    static constexpr std::size_t kDecoderTaskStack = 16384;  // libopus decode is stack-hungry; PSRAM
+    QueueHandle_t audio_rx_queue_{nullptr};
+    TaskHandle_t decoder_task_{nullptr};
+    std::atomic<bool> decoder_should_exit_{false};
+    std::mutex decoder_mutex_;
     // Session-cumulative eviction count, read cross-task by
     // tx_evicted_chunks() → conv-task metrics.
     std::atomic<std::uint32_t> tx_evicted_total_{0};
@@ -892,6 +1132,11 @@ tl::expected<void, ConversationError>
 XiaoZhiClient::submit_tool_result(std::string_view call_id, std::string_view output_json)
 {
     return impl_->submit_tool_result(call_id, output_json);
+}
+
+tl::expected<void, ConversationError> XiaoZhiClient::push_text(std::string_view text)
+{
+    return impl_->push_text(text);
 }
 
 tl::expected<void, ConversationError> XiaoZhiClient::cancel_response()

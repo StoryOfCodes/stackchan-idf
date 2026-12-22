@@ -53,9 +53,14 @@ bool ota_busy()
 // Anything that must keep the device awake right now.
 bool busy()
 {
-    // Talking = waiting for or playing a reply. Reconnects do not count, so a
-    // device without Wi-Fi still goes to sleep.
-    return g_state->conv.status.load(std::memory_order_relaxed) == ConvStatus::Talking ||
+    // In a turn. Reconnects do not count, so a device without Wi-Fi still goes
+    // to sleep. UserSpeaking is only a mic loudness gate, so it must not
+    // restart the timer (a noisy room would drain the battery); poll() merely
+    // avoids falling asleep in that moment.
+    const ConvStatus cs = g_state->conv.status.load(std::memory_order_relaxed);
+    return cs == ConvStatus::Talking || cs == ConvStatus::Thinking ||
+           cs == ConvStatus::ToolRunning || cs == ConvStatus::AgentWaiting ||
+           g_state->reminder_pending() ||
            g_state->audio_stream_active.load(std::memory_order_relaxed) ||
            g_state->dance.active.load(std::memory_order_relaxed) ||
            g_state->lt.active.load(std::memory_order_relaxed) ||
@@ -142,6 +147,7 @@ void poll()
         return;
     }
     if (now - g_last_activity_us < g_timeout_us) return;
+    if (g_state->conv.status.load(std::memory_order_relaxed) == ConvStatus::UserSpeaking) return;
     if (ota_busy()) { // checked last: builds a string
         g_last_activity_us = now;
         return;

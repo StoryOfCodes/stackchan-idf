@@ -597,6 +597,12 @@
       <div class="av-row"><label for="av-cheek-oy">ほっぺ 縦オフセット</label>
         <input type="range" id="av-cheek-oy" min="-40" max="40" step="1" value="0">
         <span class="av-val" id="av-cheek-oy-v">0</span></div>
+      <div class="av-row"><label for="av-acc-0">アクセサリ 1 (首輪と鈴)</label>
+        <input type="checkbox" id="av-acc-0"></div>
+      <div class="av-row"><label for="av-acc-1">アクセサリ 2〜8 (DSL 用の予備スロット)</label>
+        <span style="display:flex;gap:0.35rem;flex-wrap:wrap">
+          <input type="checkbox" id="av-acc-1" title="accessory_1"><input type="checkbox" id="av-acc-2" title="accessory_2"><input type="checkbox" id="av-acc-3" title="accessory_3"><input type="checkbox" id="av-acc-4" title="accessory_4"><input type="checkbox" id="av-acc-5" title="accessory_5"><input type="checkbox" id="av-acc-6" title="accessory_6"><input type="checkbox" id="av-acc-7" title="accessory_7">
+        </span></div>
       <div class="av-row"><label for="av-col-face">顔の色</label>
         <input type="color" id="av-col-face" value="#ffffff"></div>
       <div class="av-row"><label for="av-col-bg">背景色</label>
@@ -728,6 +734,11 @@
         <span>自動ゲイン制御 (AGC) を有効にする</span>
       </label>
       <p class="hint">周辺の雑音レベルを自動追跡して、静かな部屋でも騒音下でも声に反応するよう感度を調整します。OFF にすると固定閾値で判定 (環境変化に弱いが予測しやすい)。保存後の再起動で反映されます。</p>
+      <label class="toggle-label" for="mic-lip-vowel" style="margin-top:0.5rem">
+        <input type="checkbox" id="mic-lip-vowel">
+        <span>母音に合わせて口の形を変える</span>
+      </label>
+      <p class="hint">声のフォルマント (共鳴周波数) から「あいうえお」を推定し、口の開きと横幅を母音ごとに変えます。OFF にすると声の大きさだけで口を開閉。保存後の再起動で反映されます。</p>
 
       <h2 class="section-title" style="margin-top:1rem">jtts ボイス</h2>
       <p class="hint" style="margin-bottom:0.5rem">空欄や変更なしで「保存」を押すと現在の設定は維持されます。</p>
@@ -809,6 +820,14 @@
         (漢字は発声時に無視されます)。<code>|</code> を省くと表示と読みが同じになります。
         例: <code>こんにちは | こんにちわ</code></p>
       <textarea id="jtts-phrases" rows="6" placeholder="こんにちは | こんにちわ&#10;スタックチャンです | すたっくちゃんです&#10;やっほー"></textarea>
+      <label for="jtts-phrase-order">発話の順序</label>
+      <select id="jtts-phrase-order">
+        <option value="random">ランダム (毎回どれかを選ぶ)</option>
+        <option value="sequential">連続 (上の行から順に、最後まで行ったら先頭へ)</option>
+      </select>
+      <label for="jtts-prox-phrases" style="margin-top:0.75rem">近接時の発話フレーズ (一行 1 つ、CoreS3)</label>
+      <p class="hint" style="margin:0.2rem 0">手を近づけたときに 1 つ選んで話します (形式は上と同じ)。空なら吹き出しだけ出します。</p>
+      <textarea id="jtts-prox-phrases" rows="3" placeholder="なあに？ | なあに&#10;ちかいよ&#10;..."></textarea>
     </div>
 
     <div id="audio-section">
@@ -946,6 +965,7 @@
         <span>頭タッチで会話を中断する (バージイン)</span>
       </label>
       <p class="hint">応答再生中にアバター画面 (頭) をタップで AI 応答を中断します。タッチ センサが敏感で誤動作しやすいので、初期値はオフです。なでなで (前→中→後の連続タッチ) は本トグルとは独立で常に有効です。保存後の再起動で反映されます。</p>
+      <div id="prox-anchor"></div>
     </div>
   </section><!-- /tab-panel "chat" -->
 
@@ -1096,6 +1116,8 @@
         選んで「書き込み」を押すと、暗号化された BLE 経由で新ファームを別パーティションに書き込み、
         再起動します。成功後はブラウザ側で BLE が切断されるので、手動で再接続してください。
       </p>
+      <label for="ota-channel">チャンネル</label>
+      <select id="ota-channel" style="margin-bottom:0.5rem" title="正式版以外 (alpha / beta / rc) も一覧に出す"></select>
       <label for="ota-release">リリース</label>
       <select id="ota-release" style="margin-bottom:0.5rem"><option value="">(自前ファイルを使う)</option></select>
       <div class="ota-row">
@@ -1215,6 +1237,12 @@ const CHR_OPERATION_MODE = 'e3f0a025-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // on, a screen tap mid-reply interrupts the AI; off by default because
 // the capacitive pad fires false positives from incidental contact.
 const CHR_BARGE_IN_ENABLED = 'e3f0a026-7b1c-4d2a-9e6f-2c5a8d4b1f00';
+// Proximity (CoreS3 LTR-553): R = 12 B [en u8, near u16, far u16, hold u16,
+// cooldown u8, raw u16, near_now u8, available u8], W = first 8 B. Immediate.
+const CHR_PROXIMITY = 'e3f0a030-7b1c-4d2a-9e6f-2c5a8d4b1f00';
+// ProximityTuning: R = 11 B [gain, led_freq, led_duty, led_current, pulses,
+// meas_rate, offset u16, raw u16, saturated], W = first 8 B. Immediate.
+const CHR_PROXIMITY_TUNING = 'e3f0a031-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // DeviceName (R/W) — operator-set BLE advertising name + mDNS hostname seed.
 const CHR_DEVICE_NAME = 'e3f0a027-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // AuthPassword (write-only) — set/clears the BLE+HTTP auth gate. Empty body
@@ -1231,6 +1259,7 @@ const CHR_LIP_SYNC_MODE = 'e3f0a02a-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // MicLipAgcEnabled — encrypted 1-byte flag. When 1, mic lip-sync uses
 // adaptive noise-floor tracking. Staged via Apply path (reboot required).
 const CHR_MIC_LIP_AGC = 'e3f0a02b-7b1c-4d2a-9e6f-2c5a8d4b1f00';
+const CHR_MIC_LIP_VOWEL = 'e3f0a032-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // SpeakerVolume — encrypted R/W. 2-byte payload [pct LE u16] in 0..200
 // (100 = factory default per board). Live-applied (no reboot).
 const CHR_SPEAKER_VOLUME = 'e3f0a02c-7b1c-4d2a-9e6f-2c5a8d4b1f00';
@@ -1300,7 +1329,7 @@ const DIS_CHRS = {
 
 // --- State ---
 let bleDevice = null, bleServer = null, svc = null;
-let chrSsid = null, chrPass = null, chrKey = null, chrApply = null, chrStatus = null, chrKx = null, chrEn = null, chrRtpEn = null, chrJttsIdleEn = null, chrJtts = null, chrOtaCtrl = null, chrOtaData = null, chrProvider = null, chrGeminiKey = null, chrXiaozhiUrl = null, chrXiaozhiToken = null, chrFaceConfig = null, chrBattery = null, chrBatGauge = null, chrStartupArp = null, chrServoEnabled = null, chrMcpToken = null, chrLtConfig = null, chrServoLimits = null, chrServoRangeMode = null, chrServoPositions = null, chrBoardKind = null, chrWifiIp = null, chrWifiMac = null, chrAudioCtrl = null, chrAudioData = null, chrAudioCredit = null, chrAudioMetrics = null, chrLedState = null, chrMicLipGain = null, chrLedMouthSync = null, chrLipSyncMode = null, chrMicLipAgc = null, chrSpeakerVolume = null, chrJttsSay = null, chrSanoTts = null, chrOperationMode = null, chrAudioOutput = null, chrBargeIn = null, chrDeviceName = null, chrAuthPassword = null, chrAvatarBc = null;
+let chrSsid = null, chrPass = null, chrKey = null, chrApply = null, chrStatus = null, chrKx = null, chrEn = null, chrRtpEn = null, chrJttsIdleEn = null, chrJtts = null, chrOtaCtrl = null, chrOtaData = null, chrProvider = null, chrGeminiKey = null, chrXiaozhiUrl = null, chrXiaozhiToken = null, chrFaceConfig = null, chrBattery = null, chrBatGauge = null, chrStartupArp = null, chrServoEnabled = null, chrMcpToken = null, chrLtConfig = null, chrServoLimits = null, chrServoRangeMode = null, chrServoPositions = null, chrBoardKind = null, chrWifiIp = null, chrWifiMac = null, chrAudioCtrl = null, chrAudioData = null, chrAudioCredit = null, chrAudioMetrics = null, chrLedState = null, chrMicLipGain = null, chrLedMouthSync = null, chrLipSyncMode = null, chrMicLipAgc = null, chrMicLipVowel = null, chrSpeakerVolume = null, chrJttsSay = null, chrSanoTts = null, chrOperationMode = null, chrAudioOutput = null, chrBargeIn = null, chrProximity = null, chrProximityTuning = null, chrDeviceName = null, chrAuthPassword = null, chrAvatarBc = null;
 let boardKind = null; // null = unknown (older firmware), else 0/1/2 from BOARD_*
 let batteryPollTimer = null;  // setInterval handle while connected
 let jttsInitialJson = '';  // last read JSON, used to detect Apply-time changes
@@ -1315,6 +1344,39 @@ let authSalt = new Uint8Array(0);
 // Shared implementation (settings_common.js). Classless calls render as
 // "info" on this page — the historical default here.
 StackchanSettings.init({ logDefaultClass: 'info' });
+StackchanSettings.proxInsertSection(document.getElementById('prox-anchor'));
+// chr 0x30 → {enabled, near, far, hold_ms, cooldown_s, raw, near_now, available}
+function proxDecode(b) {
+  if (!b || b.length < 12) return null;
+  const u16 = (i) => b[i] | (b[i + 1] << 8);
+  return { enabled: b[0] !== 0, near: u16(1), far: u16(3), hold_ms: u16(5), cooldown_s: b[7],
+           raw: u16(8), near_now: b[10] !== 0, available: b[11] !== 0 };
+}
+function proxEncode(v) {
+  return new Uint8Array([v.enabled ? 1 : 0, v.near & 0xff, v.near >> 8, v.far & 0xff, v.far >> 8,
+                         v.hold_ms & 0xff, v.hold_ms >> 8, v.cooldown_s & 0xff]);
+}
+StackchanSettings.proxLivePolling(async () => {
+  if (!chrProximity) throw new Error('no chr');
+  return proxDecode(await readEncrypted(chrProximity));
+});
+function proxTuningDecode(b) {
+  if (!b || b.length < 8) return null;
+  return { gain: b[0], led_freq: b[1], led_duty: b[2], led_current: b[3], pulses: b[4], meas_rate: b[5],
+           offset: b[6] | (b[7] << 8) };
+}
+StackchanSettings.proxSetupApply(async (v) => {
+  if (!chrProximity) throw new Error('未接続か、この firmware は近接センサー非対応です');
+  await writeEncrypted(chrProximity, proxEncode(v));
+  document.getElementById('prox-enabled').dataset.initial = JSON.stringify(v);
+  log(`近接の閾値を適用 (near=${v.near} far=${v.far} hold=${v.hold_ms}ms cooldown=${v.cooldown_s}s) — 即時反映`, 'ok');
+});
+StackchanSettings.proxSetupTuning(async (v) => {
+  if (!chrProximityTuning) throw new Error('未接続か、この firmware は調整モード非対応です');
+  await writeEncrypted(chrProximityTuning, new Uint8Array([v.gain, v.led_freq, v.led_duty, v.led_current,
+                                                           v.pulses, v.meas_rate, v.offset & 0xff, v.offset >> 8]));
+  log(`近接センサー調整を適用 (gain=${['x16','x32','x64'][v.gain]} LED=${[5,10,20,50,100][v.led_current]}mA pulses=${v.pulses} offset=${v.offset})`, 'ok');
+});
 const log = StackchanSettings.log;
 
 // --- UI helpers ---
@@ -1329,6 +1391,7 @@ function setBleUi(connected) {
   applyBtn.textContent = '保存 & 再起動';
   document.getElementById('btn-disconnect').disabled = !connected;
   document.getElementById('btn-connect').disabled = connected;
+  if (!connected) StackchanSettings.proxLiveStop();
   // Enable the jtts-say test button only while connected AND the chr
   // is present (older firmware won't expose it).
   const sayBtn = document.getElementById('btn-jtts-say');
@@ -1779,6 +1842,11 @@ function readJttsForm() {
   const phrases = StackchanSettings.jttsPhrasesFromText(
       document.getElementById('jtts-phrases').value);
   if (phrases.length > 0) obj.phrases = phrases;
+  const order = document.getElementById('jtts-phrase-order').value;
+  if (order === 'sequential') obj.phrase_order = order;
+  const proxPhrases = StackchanSettings.jttsPhrasesFromText(
+      document.getElementById('jtts-prox-phrases').value);
+  if (proxPhrases.length > 0) obj.proximity_phrases = proxPhrases;
   return obj;
 }
 
@@ -1791,6 +1859,8 @@ function writeJttsForm(json) {
     document.getElementById(id).value = '';
   }
   document.getElementById('jtts-phrases').value = '';
+  document.getElementById('jtts-prox-phrases').value = '';
+  document.getElementById('jtts-phrase-order').value = 'random';
   if (!json) return;
   let obj;
   try { obj = JSON.parse(json); }
@@ -1812,6 +1882,13 @@ function writeJttsForm(json) {
   if (Array.isArray(obj.phrases)) {
     document.getElementById('jtts-phrases').value =
         StackchanSettings.jttsPhrasesToText(obj.phrases);
+  }
+  if (obj.phrase_order === 'sequential') {
+    document.getElementById('jtts-phrase-order').value = 'sequential';
+  }
+  if (Array.isArray(obj.proximity_phrases)) {
+    document.getElementById('jtts-prox-phrases').value =
+        StackchanSettings.jttsPhrasesToText(obj.proximity_phrases);
   }
 }
 
@@ -1906,6 +1983,12 @@ function applyCapabilityGating() {
                     (boardKind === BOARD_ATOM_NYAN) ||
                     (boardKind === BOARD_ATOM_S3);
   document.getElementById('dis-battery-row').style.display = noBattery ? 'none' : '';
+  // Proximity sensor: CoreS3 mainboard only (BOARDS.proximity); unknown → show.
+  {
+    const cap = StackchanSettings.BOARDS[boardKind];
+    StackchanSettings.proxSetVisible(!chrProximity ? false : (cap ? !!cap.proximity : true));
+    if (!chrProximity) StackchanSettings.proxLiveStop();
+  }
   if (noBattery) {
     setVisible('label.toggle-label[for="bat-gauge-enabled"]', false);
     setVisible('label.toggle-label[for="bat-gauge-enabled"] + p.hint', false);
@@ -1934,6 +2017,7 @@ function applyCapabilityGating() {
   if (fwEl && hdrFw && fwEl.textContent && fwEl.textContent !== '—') {
     hdrFw.textContent = fwEl.textContent;
     if (headerInfo) headerInfo.hidden = false;
+    applyFirmwareChannel(fwEl.textContent);
   }
 }
 
@@ -1988,23 +2072,55 @@ async function extractZip(buffer) {
 // Load release list (same versions.json the Web Flasher uses). Populates the
 // OTA release dropdown — independent of BLE state, so a user can pick a
 // release before the device is even connected.
-let otaReleases = [];
+// The manifest (versions-all.json) carries every channel; the チャンネル
+// dropdown (default: 正式 = stable, remembered in localStorage) decides which
+// tags are offered. Once the device reports its firmware tag, a device
+// running an alpha build widens the default to alpha so it can find the
+// next alpha (see applyFirmwareChannel).
+let otaReleases = [];       // entries visible under the chosen channel
+let otaAllReleases = [];    // full manifest
+let otaChannelTouched = false;  // user picked a channel explicitly this session
+StackchanSettings.populateChannelSelect(document.getElementById('ota-channel'),
+                                        StackchanSettings.loadChannelPref());
+function renderOtaReleases() {
+  const sel = document.getElementById('ota-release');
+  const channel = document.getElementById('ota-channel').value;
+  otaReleases = StackchanSettings.filterReleases(otaAllReleases, channel);
+  const keep = sel.value;
+  sel.innerHTML = '<option value="">(自前ファイルを使う)</option>';
+  for (const rel of otaReleases) {
+    const o = document.createElement('option');
+    o.value = rel.tag;
+    o.textContent = StackchanSettings.releaseLabel(rel);
+    sel.appendChild(o);
+  }
+  if (keep && otaReleases.some(r => r.tag === keep)) sel.value = keep;
+}
 async function loadOtaReleases() {
   const sel = document.getElementById('ota-release');
   if (!sel) return;
   try {
-    const r = await fetch('./versions.json', { cache: 'no-cache' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    otaReleases = await r.json();
-    sel.innerHTML = '<option value="">(自前ファイルを使う)</option>';
-    for (const rel of otaReleases) {
-      const o = document.createElement('option');
-      o.value = rel.tag;
-      o.textContent = rel.tag;
-      sel.appendChild(o);
-    }
+    otaAllReleases = await StackchanSettings.fetchReleaseManifest('./');
+    renderOtaReleases();
   } catch (e) {
     sel.innerHTML = '<option value="">(リリース一覧取得失敗)</option>';
+  }
+}
+document.getElementById('ota-channel').addEventListener('change', () => {
+  otaChannelTouched = true;
+  StackchanSettings.saveChannelPref(document.getElementById('ota-channel').value);
+  renderOtaReleases();
+});
+// Called when the DIS firmware revision arrives: a device on a pre-release
+// channel should see that channel by default (unless the user already
+// chose one). Never narrows a wider choice.
+function applyFirmwareChannel(fwTag) {
+  if (otaChannelTouched) return;
+  const chSel = document.getElementById('ota-channel');
+  const wider = StackchanSettings.widerChannel(chSel.value, StackchanSettings.channelForFirmware(fwTag));
+  if (wider !== chSel.value) {
+    chSel.value = wider;
+    renderOtaReleases();
   }
 }
 
@@ -2112,6 +2228,7 @@ async function performFetchOta(tag) {
   document.getElementById('btn-ota').disabled = true;
   document.getElementById('btn-apply').disabled = true;
   document.getElementById('btn-disconnect').disabled = true;
+  StackchanSettings.proxLiveStop();
   try {
     log(`機体に ${tag} の取得を指示します…`);
     await writeEncrypted(chrOtaCtrl, strToBytes(JSON.stringify({op: 'fetch', tag})));
@@ -2168,6 +2285,7 @@ async function performOta(file) {
   document.getElementById('btn-ota').disabled = true;
   document.getElementById('btn-apply').disabled = true;
   document.getElementById('btn-disconnect').disabled = true;
+  StackchanSettings.proxLiveStop();
   try {
     const total = file.size;
     log(`OTA 開始: ${file.name} (${fmtBytes(total)})`);
@@ -2680,12 +2798,15 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
       ['ledMouthSync', CHR_LED_MOUTH_SYNC],
       ['lipSyncMode',  CHR_LIP_SYNC_MODE],
       ['micLipAgc',    CHR_MIC_LIP_AGC],
+      ['micLipVowel',  CHR_MIC_LIP_VOWEL],
       ['speakerVolume', CHR_SPEAKER_VOLUME],
       ['jttsSay',       CHR_JTTS_SAY],
       ['sanoTts',       CHR_SANOTTS],
       ['operationMode', CHR_OPERATION_MODE],
       ['audioOutput',   CHR_AUDIO_OUTPUT],
       ['bargeIn',       CHR_BARGE_IN_ENABLED],
+      ['proximity',     CHR_PROXIMITY],
+      ['proximityTuning', CHR_PROXIMITY_TUNING],
       ['deviceName',    CHR_DEVICE_NAME],
       ['authPassword',  CHR_AUTH_PASSWORD],
       ['avatarBc',  CHR_AVATAR_BC],
@@ -2737,12 +2858,15 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
     chrLedMouthSync = found.ledMouthSync ?? null;
     chrLipSyncMode = found.lipSyncMode ?? null;
     chrMicLipAgc = found.micLipAgc ?? null;
+    chrMicLipVowel = found.micLipVowel ?? null;
     chrSpeakerVolume = found.speakerVolume ?? null;
     chrJttsSay = found.jttsSay ?? null;
     chrSanoTts = found.sanoTts ?? null;
     chrOperationMode = found.operationMode ?? null;
     chrAudioOutput = found.audioOutput ?? null;
     chrBargeIn = found.bargeIn ?? null;
+    chrProximity = found.proximity ?? null;
+    chrProximityTuning = found.proximityTuning ?? null;
     chrDeviceName = found.deviceName ?? null;
     chrAuthPassword = found.authPassword ?? null;
     chrAvatarBc = found.avatarBc ?? null;
@@ -2868,6 +2992,18 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
       }
     }
 
+    if (chrMicLipVowel) {
+      try {
+        const vowelBytes = await readEncrypted(chrMicLipVowel);
+        const enabled = vowelBytes.length > 0 && vowelBytes[0] !== 0;
+        document.getElementById('mic-lip-vowel').checked = enabled;
+        document.getElementById('mic-lip-vowel').dataset.initial = enabled ? '1' : '0';
+        log(`母音で口の形: ${enabled ? '有効' : '無効'}`);
+      } catch (e) {
+        log(`母音口形状 状態の取得失敗: ${e.message}`, 'err');
+      }
+    }
+
     if (chrOperationMode) {
       try {
         const omBytes = await readEncrypted(chrOperationMode);
@@ -2907,6 +3043,28 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
         log(`バージイン (頭タッチで会話中断): ${enabled ? '有効' : '無効'}`);
       } catch (e) {
         log(`バージイン 状態の取得失敗: ${e.message}`, 'err');
+      }
+    }
+
+    if (chrProximity) {
+      try {
+        const v = proxDecode(await readEncrypted(chrProximity));
+        if (v) {
+          StackchanSettings.proxFillForm(v);
+          StackchanSettings.proxShowLive(v);
+          if (v.available) StackchanSettings.proxLiveStart();
+          document.getElementById('prox-enabled').dataset.initial = JSON.stringify(StackchanSettings.proxFormValues());
+          log(`近接: ${v.available ? (v.enabled ? '有効' : '無効') : 'センサーなし'} (near=${v.near} far=${v.far} hold=${v.hold_ms}ms cooldown=${v.cooldown_s}s)`);
+        }
+      } catch (e) {
+        log(`近接 状態の取得失敗: ${e.message}`, 'err');
+      }
+      if (chrProximityTuning) {
+        try {
+          StackchanSettings.proxFillTuning(proxTuningDecode(await readEncrypted(chrProximityTuning)));
+        } catch (e) {
+          log(`近接センサー調整 の取得失敗: ${e.message}`, 'err');
+        }
       }
     }
 
@@ -3133,9 +3291,11 @@ function onDisconnected() {
   delete document.getElementById('led-mouth-sync').dataset.initial;
   delete document.getElementById('lip-sync-mode').dataset.initial;
   delete document.getElementById('mic-lip-agc').dataset.initial;
+  delete document.getElementById('mic-lip-vowel').dataset.initial;
   delete document.getElementById('operation-mode').dataset.initial;
   delete document.getElementById('audio-output').dataset.initial;
   delete document.getElementById('barge-in-enabled').dataset.initial;
+  delete document.getElementById('prox-enabled').dataset.initial;
   delete document.getElementById('bat-gauge-enabled').dataset.initial;
   delete document.getElementById('startup-arpeggio-enabled').dataset.initial;
   delete document.getElementById('servo-enabled').dataset.initial;
@@ -3268,6 +3428,15 @@ document.getElementById('btn-apply').addEventListener('click', async () => {
       log(`マイク AGC を ${agcCheckbox.checked ? '有効' : '無効'} に切り替え`, 'ok');
     }
 
+    // Mic lip-sync vowel shaping: only push if it changed AND chr is present.
+    const vowelCheckbox = document.getElementById('mic-lip-vowel');
+    const vowelInitial = vowelCheckbox.dataset.initial;
+    const vowelWanted = vowelCheckbox.checked ? '1' : '0';
+    if (chrMicLipVowel && vowelInitial !== undefined && vowelInitial !== vowelWanted) {
+      await writeEncrypted(chrMicLipVowel, new Uint8Array([vowelCheckbox.checked ? 1 : 0]));
+      log(`母音で口の形を変える を ${vowelCheckbox.checked ? '有効' : '無効'} に切り替え`, 'ok');
+    }
+
     // Operation mode: only push if it changed AND chr is present.
     const omSel = document.getElementById('operation-mode');
     const omInitial = omSel.dataset.initial;
@@ -3295,6 +3464,17 @@ document.getElementById('btn-apply').addEventListener('click', async () => {
     if (chrBargeIn && biInitial !== undefined && biInitial !== biWanted) {
       await writeEncrypted(chrBargeIn, new Uint8Array([biCheckbox.checked ? 1 : 0]));
       log(`バージインを ${biCheckbox.checked ? '有効' : '無効'} に切り替え`, 'ok');
+    }
+
+    // Proximity: immediate on the device (no Apply); push only on change.
+    if (chrProximity) {
+      const pv = StackchanSettings.proxFormValues();
+      const pjson = JSON.stringify(pv);
+      if (document.getElementById('prox-enabled').dataset.initial !== pjson) {
+        await writeEncrypted(chrProximity, proxEncode(pv));
+        document.getElementById('prox-enabled').dataset.initial = pjson;
+        log(`近接の設定を送信 (near=${pv.near} far=${pv.far} hold=${pv.hold_ms}ms cooldown=${pv.cooldown_s}s) — 即時反映`, 'ok');
+      }
     }
 
     // Device name: only push when the input actually differs from the
@@ -3500,7 +3680,20 @@ const AV_CONTROL_IDS = ['av-brow-show', 'av-eye-r', 'av-eye-ox', 'av-eye-oy',
   'av-brow-ox', 'av-brow-oy', 'av-mouth-ox', 'av-mouth-oy',
   'av-mouth-minw', 'av-mouth-maxw', 'av-mouth-minh', 'av-mouth-maxh',
   'av-cheek-show', 'av-cheek-r', 'av-cheek-ox', 'av-cheek-oy',
+  'av-acc-0', 'av-acc-1', 'av-acc-2', 'av-acc-3', 'av-acc-4', 'av-acc-5', 'av-acc-6', 'av-acc-7',
   'av-col-face', 'av-col-bg'];
+
+// Accessory slots (FaceTuning::accessories bitmask; DSL accessory_0..7).
+// Slot 0 = collar + bell in the bundled presets; the rest are free for
+// user DSL to interpret.
+function avAccMask() {
+  let mask = 0;
+  for (let i = 0; i < 8; i++) if (avEl('av-acc-' + i).checked) mask |= (1 << i);
+  return mask;
+}
+function avSetAccMask(mask) {
+  for (let i = 0; i < 8; i++) avEl('av-acc-' + i).checked = !!(mask & (1 << i));
+}
 
 let avModule = null;     // resolved AvatarModule instance, or null when absent
 let avWriteTimer = null; // debounce handle for the BLE write
@@ -3531,6 +3724,9 @@ function avPushPreview() {
     m._avatar_set_cheeks_visible(avEl('av-cheek-show').checked ? 1 : 0);
     m._avatar_set_cheek_params(avNum('av-cheek-r'), avNum('av-cheek-ox'), avNum('av-cheek-oy'));
   }
+  if (typeof m._avatar_set_accessories === 'function') {
+    m._avatar_set_accessories(avAccMask());
+  }
   m._avatar_set_colors(avHexRgb(avEl('av-col-face').value), avHexRgb(avEl('av-col-bg').value));
 }
 
@@ -3545,6 +3741,7 @@ function avFaceConfigJson() {
     mouth_minh: avInt('av-mouth-minh'), mouth_maxh: avInt('av-mouth-maxh'),
     cheek: avEl('av-cheek-show').checked ? 1 : 0,
     cheek_r: avNum('av-cheek-r'), cheek_ox: avNum('av-cheek-ox'), cheek_oy: avNum('av-cheek-oy'),
+    acc: avAccMask(),
     face_color: avEl('av-col-face').value, bg_color: avEl('av-col-bg').value });
 }
 
@@ -3579,6 +3776,8 @@ function seedAvatarControls(json) {
   set('av-mouth-minh', o.mouth_minh); set('av-mouth-maxh', o.mouth_maxh);
   if ('cheek' in o) avEl('av-cheek-show').checked = !!o.cheek;
   set('av-cheek-r', o.cheek_r); set('av-cheek-ox', o.cheek_ox); set('av-cheek-oy', o.cheek_oy);
+  if (typeof o.acc === 'number') avSetAccMask(o.acc);
+  else if (Array.isArray(o.acc)) avSetAccMask(o.acc.reduce((m, v, i) => (v ? m | (1 << i) : m), 0));
   if (typeof o.face_color === 'string') set('av-col-face', o.face_color);
   if (typeof o.bg_color === 'string') set('av-col-bg', o.bg_color);
   avUpdateReadouts();

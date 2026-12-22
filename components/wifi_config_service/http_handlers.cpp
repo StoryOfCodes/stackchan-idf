@@ -146,6 +146,7 @@ VoiceDbStatusGetter g_voice_db_status_getter = nullptr;
 HmmVoiceSink g_hmm_voice_sink = nullptr;
 SanoWeightsSink g_sano_weights_sink = nullptr;
 SanoWeightsStatusGetter g_sano_weights_status_getter = nullptr;
+ProximityStatusGetter g_proximity_status_getter = nullptr;
 
 // sanoTTS 取得ジョブ (BLE / HTTP 共用)。g_mutex で保護。
 enum class SanoFetchState : std::uint8_t { Idle, Running, Done, Error };
@@ -467,6 +468,8 @@ esp_err_t handle_status_get(httpd_req_t* req)
     const std::string idf_ver = desc ? desc->idf_ver : "unknown";
     const std::string ip = current_wifi_ip();
 
+    ProximityStatus prox;
+    if (ProximityStatusGetter pg = g_proximity_status_getter; pg) prox = pg();
     std::string body = "{";
     body += "\"firmware\":\"" + escape_json(fw) + "\",";
     body += "\"idf\":\"" + escape_json(idf_ver) + "\",";
@@ -491,7 +494,15 @@ esp_err_t handle_status_get(httpd_req_t* req)
     body += "\"audio_output\":" + std::to_string(static_cast<int>(cfg.audio_output)) + ",";
     body += "\"lip_sync_mode\":" + std::to_string(static_cast<int>(cfg.lip_sync_mode)) + ",";
     body += "\"mic_lip_agc_enabled\":" + std::string(cfg.mic_lip_agc_enabled ? "true" : "false") + ",";
+    body += "\"mic_lip_vowel_enabled\":" + std::string(cfg.mic_lip_vowel_enabled ? "true" : "false") + ",";
+    body += "\"mic_lip_vowel_debug\":" + std::string(cfg.mic_lip_vowel_debug ? "true" : "false") + ",";
     body += "\"barge_in_enabled\":" + std::string(cfg.barge_in_enabled ? "true" : "false") + ",";
+    body += "\"proximity_enabled\":" + std::string(cfg.proximity_enabled ? "true" : "false") + ",";
+    body += "\"proximity_near\":" + std::to_string(cfg.proximity_near) + ",";
+    body += "\"proximity_far\":" + std::to_string(cfg.proximity_far) + ",";
+    body += "\"proximity_hold_ms\":" + std::to_string(cfg.proximity_hold_ms) + ",";
+    body += "\"proximity_cooldown_s\":" + std::to_string(cfg.proximity_cooldown_s) + ",";
+    body += "\"proximity_available\":" + std::string(prox.available ? "true" : "false") + ",";
     body += "\"device_name\":\"" + escape_json(cfg.device_name) + "\",";
     body += "\"has_auth_password\":" + std::string(cfg.auth_password.empty() ? "false" : "true") + ",";
     // Token itself is never returned; the UI only needs to know whether the
@@ -508,6 +519,8 @@ esp_err_t handle_status_get(httpd_req_t* req)
     body += "\"refill_ms\":" + std::to_string(cfg.refill_ms) + ",";
     body += "\"sleep_after_min\":" + std::to_string(cfg.sleep_after_min) + ",";
     body += "\"conv_extra_headers\":\"" + escape_json(cfg.conv_extra_headers) + "\",";
+    body += "\"agent_url\":\"" + escape_json(cfg.agent_url) + "\",";
+    body += "\"has_agent_token\":" + std::string(cfg.agent_token.empty() ? "false" : "true") + ",";
     body += "\"battery_mv\":" + std::to_string(bat_mv) + ",";
     body += "\"battery_ma\":" + std::to_string(bat_ma) + ",";
     body += "\"battery_pct\":" + std::to_string(bat_pct) + ",";
@@ -705,6 +718,176 @@ esp_err_t handle_mic_lip_agc_post(httpd_req_t* req)
     return send_empty(req);
 }
 
+esp_err_t handle_mic_lip_vowel_post(httpd_req_t* req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    std::string body;
+    if (read_body_str(req, body, 8) != ESP_OK) return ESP_OK;
+    const bool enabled = !body.empty() && body[0] == '1';
+    xSemaphoreTake(g_mutex, portMAX_DELAY);
+    g_staging.set_num("mic-lip-vowel", enabled ? 1 : 0);
+    xSemaphoreGive(g_mutex);
+    return send_empty(req);
+}
+
+// POST /api/mic-lip-vowel-debug — "1" shows the detected vowel in the balloon
+// (debug aid for tuning). Immediate: persisted + applied without reboot.
+esp_err_t handle_mic_lip_vowel_debug_post(httpd_req_t* req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    std::string body;
+    if (read_body_str(req, body, 8) != ESP_OK) return ESP_OK;
+    const bool enabled = !body.empty() && body[0] == '1';
+    apply_immediate_num("mic-lip-vowel-debug", enabled ? 1 : 0);
+    return send_empty(req);
+}
+
+// GET /api/proximity — live sensor reading + the current tunables (light
+// enough to poll at a few Hz while the user adjusts thresholds).
+// POST /api/proximity — JSON with any subset of
+//   {"enabled":bool,"near":0..2047,"far":0..2047,"hold_ms":0..5000,"cooldown_s":0..120}
+// Each present key is applied immediately (SharedState via the change hook)
+// and persisted on its own. far >= near is accepted; demo_loop clamps far
+// below near at use time.
+std::string proximity_json()
+{
+    ProximityStatus st;
+    if (ProximityStatusGetter getter = g_proximity_status_getter; getter) st = getter();
+    xSemaphoreTake(g_mutex, portMAX_DELAY);
+    const config::DeviceConfig cfg = g_active;
+    xSemaphoreGive(g_mutex);
+    std::string body = "{";
+    body += "\"available\":" + std::string(st.available ? "true" : "false") + ",";
+    body += "\"raw\":" + std::to_string(st.raw) + ",";
+    body += "\"near_now\":" + std::string(st.near ? "true" : "false") + ",";
+    body += "\"enabled\":" + std::string(cfg.proximity_enabled ? "true" : "false") + ",";
+    body += "\"near\":" + std::to_string(cfg.proximity_near) + ",";
+    body += "\"far\":" + std::to_string(cfg.proximity_far) + ",";
+    body += "\"hold_ms\":" + std::to_string(cfg.proximity_hold_ms) + ",";
+    body += "\"cooldown_s\":" + std::to_string(cfg.proximity_cooldown_s) + ",";
+    body += "\"saturated\":" + std::string(st.saturated ? "true" : "false") + ",";
+    body += "\"gain\":" + std::to_string(cfg.proximity_gain) + ",";
+    body += "\"led_freq\":" + std::to_string(cfg.proximity_led_freq) + ",";
+    body += "\"led_duty\":" + std::to_string(cfg.proximity_led_duty) + ",";
+    body += "\"led_current\":" + std::to_string(cfg.proximity_led_current) + ",";
+    body += "\"pulses\":" + std::to_string(cfg.proximity_pulses) + ",";
+    body += "\"meas_rate\":" + std::to_string(cfg.proximity_meas_rate) + ",";
+    body += "\"offset\":" + std::to_string(cfg.proximity_offset);
+    body += "}";
+    return body;
+}
+
+esp_err_t handle_proximity_get(httpd_req_t* req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    return send_json(req, proximity_json());
+}
+
+esp_err_t handle_proximity_post(httpd_req_t* req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    std::string body;
+    if (read_body_str(req, body, 256) != ESP_OK) return ESP_OK;
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (root == nullptr) return send_error(req, "400 Bad Request", "invalid JSON");
+    struct Key { const char* json; const char* id; bool is_bool; };
+    static constexpr Key kKeys[] = {
+        {"enabled", "prox-enabled", true},
+        {"near", "prox-near", false},
+        {"far", "prox-far", false},
+        {"hold_ms", "prox-hold-ms", false},
+        {"cooldown_s", "prox-cooldown-s", false},
+        // 調整モード (sensor front-end); demo_loop re-programs the chip.
+        {"gain", "prox-gain", false},
+        {"led_freq", "prox-led-freq", false},
+        {"led_duty", "prox-led-duty", false},
+        {"led_current", "prox-led-current", false},
+        {"pulses", "prox-pulses", false},
+        {"meas_rate", "prox-meas-rate", false},
+        {"offset", "prox-offset", false},
+    };
+    for (const auto& k : kKeys) {
+        const cJSON* v = cJSON_GetObjectItemCaseSensitive(root, k.json);
+        if (v == nullptr) continue;
+        if (k.is_bool) {
+            if (cJSON_IsBool(v)) apply_immediate_num(k.id, cJSON_IsTrue(v) ? 1 : 0);
+            else if (cJSON_IsNumber(v)) apply_immediate_num(k.id, v->valuedouble != 0 ? 1 : 0);
+        } else if (cJSON_IsNumber(v) && v->valuedouble >= 0) {
+            apply_immediate_num(k.id, static_cast<std::uint32_t>(v->valuedouble));  // registry clamps
+        }
+    }
+    cJSON_Delete(root);
+    return send_json(req, proximity_json());
+}
+
+// GET / POST /api/led-conv — nekomimi LED feedback for the conversation
+// status badge. JSON: {"enabled":bool, "listen":{"pattern":0..5,"color":"#rrggbb"},
+// "work":{...}, "talk":{...}}. POST accepts any subset; every accepted value
+// is applied immediately (SharedState via the registry sink) and persisted.
+std::string led_conv_json()
+{
+    xSemaphoreTake(g_mutex, portMAX_DELAY);
+    const auto cfg = g_active;
+    xSemaphoreGive(g_mutex);
+    auto hex = [](std::uint32_t c) {
+        char buf[10];
+        std::snprintf(buf, sizeof(buf), "#%06lx", static_cast<unsigned long>(c & 0xFFFFFFu));
+        return std::string(buf);
+    };
+    auto group = [&](const char* name, std::uint8_t pattern, std::uint32_t color) {
+        return "\"" + std::string(name) + "\":{\"pattern\":" + std::to_string(pattern) + ",\"color\":\"" +
+               hex(color) + "\"}";
+    };
+    std::string body = "{";
+    body += "\"enabled\":" + std::string(cfg.led_conv_sync_enabled ? "true" : "false") + ",";
+    body += group("listen", cfg.led_conv_listen_pattern, cfg.led_conv_listen_color) + ",";
+    body += group("work", cfg.led_conv_work_pattern, cfg.led_conv_work_color) + ",";
+    body += group("talk", cfg.led_conv_talk_pattern, cfg.led_conv_talk_color);
+    body += "}";
+    return body;
+}
+
+esp_err_t handle_led_conv_get(httpd_req_t* req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    return send_json(req, led_conv_json());
+}
+
+esp_err_t handle_led_conv_post(httpd_req_t* req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    std::string body;
+    if (read_body_str(req, body, 512) != ESP_OK) return ESP_OK;
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (root == nullptr) return send_error(req, "400 Bad Request", "invalid JSON");
+    if (const cJSON* en = cJSON_GetObjectItemCaseSensitive(root, "enabled"); en != nullptr) {
+        if (cJSON_IsBool(en)) apply_immediate_num("led-conv-sync", cJSON_IsTrue(en) ? 1 : 0);
+        else if (cJSON_IsNumber(en)) apply_immediate_num("led-conv-sync", en->valuedouble != 0 ? 1 : 0);
+    }
+    struct Group { const char* json; const char* pattern_id; const char* color_id; };
+    static constexpr Group kGroups[] = {
+        {"listen", "led-conv-listen-pattern", "led-conv-listen-color"},
+        {"work", "led-conv-work-pattern", "led-conv-work-color"},
+        {"talk", "led-conv-talk-pattern", "led-conv-talk-color"},
+    };
+    for (const auto& g : kGroups) {
+        const cJSON* obj = cJSON_GetObjectItemCaseSensitive(root, g.json);
+        if (!cJSON_IsObject(obj)) continue;
+        if (const cJSON* p = cJSON_GetObjectItemCaseSensitive(obj, "pattern"); cJSON_IsNumber(p) && p->valuedouble >= 0) {
+            apply_immediate_num(g.pattern_id, static_cast<std::uint32_t>(p->valuedouble));  // registry clamps to 5
+        }
+        if (const cJSON* c = cJSON_GetObjectItemCaseSensitive(obj, "color"); c != nullptr) {
+            if (cJSON_IsString(c) && c->valuestring != nullptr && c->valuestring[0] == '#') {
+                apply_immediate_num(g.color_id, static_cast<std::uint32_t>(std::strtoul(c->valuestring + 1, nullptr, 16)));
+            } else if (cJSON_IsNumber(c) && c->valuedouble >= 0) {
+                apply_immediate_num(g.color_id, static_cast<std::uint32_t>(c->valuedouble));
+            }
+        }
+    }
+    cJSON_Delete(root);
+    return send_json(req, led_conv_json());
+}
+
 esp_err_t handle_barge_in_enabled_post(httpd_req_t* req)
 {
     if (!require_auth(req)) return ESP_OK;
@@ -863,6 +1046,28 @@ esp_err_t handle_conv_headers_post(httpd_req_t* req)
     if (read_body_str(req, body, kMaxConvHeaders) != ESP_OK) return ESP_OK;
     xSemaphoreTake(g_mutex, portMAX_DELAY);
     g_staging.set_str("conv-headers", std::move(body));
+    xSemaphoreGive(g_mutex);
+    return send_empty(req);
+}
+
+esp_err_t handle_agent_url_post(httpd_req_t* req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    std::string body;
+    if (read_body_str(req, body, 256) != ESP_OK) return ESP_OK;
+    xSemaphoreTake(g_mutex, portMAX_DELAY);
+    g_staging.set_str("agent-url", std::move(body));
+    xSemaphoreGive(g_mutex);
+    return send_empty(req);
+}
+
+esp_err_t handle_agent_token_post(httpd_req_t* req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    std::string body;
+    if (read_body_str(req, body, 128) != ESP_OK) return ESP_OK;
+    xSemaphoreTake(g_mutex, portMAX_DELAY);
+    g_staging.set_str("agent-token", std::move(body));
     xSemaphoreGive(g_mutex);
     return send_empty(req);
 }
@@ -1119,11 +1324,23 @@ esp_err_t handle_ota_data_post(httpd_req_t* req)
 //
 // Requires STA to be up. When STA is down this returns 502 Bad Gateway;
 // the UI should fall back to a manual tag input.
+//
+// `?all=1` proxies versions-all.json (every release channel, with a
+// "channel" field per entry) instead of the stable-only versions.json.
 esp_err_t handle_release_versions_get(httpd_req_t* req)
 {
     if (!require_auth(req)) return ESP_OK;
+    bool all = false;
+    {
+        char query[32] = {};
+        char val[4] = {};
+        if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+            httpd_query_key_value(query, "all", val, sizeof(val)) == ESP_OK) {
+            all = (val[0] == '1');
+        }
+    }
     std::string body;
-    if (!release_ota::fetch_versions_json(body)) {
+    if (!release_ota::fetch_versions_json(body, all)) {
         return send_error(req, "502 Bad Gateway",
                           "versions.json fetch failed (STA down?)");
     }
@@ -2142,7 +2359,13 @@ void register_handlers(httpd_handle_t server, const config::DeviceConfig& curren
     add(server, "/api/audio-output",    HTTP_POST, handle_audio_output_post);
     add(server, "/api/lip-sync-mode",   HTTP_POST, handle_lip_sync_mode_post);
     add(server, "/api/mic-lip-agc",     HTTP_POST, handle_mic_lip_agc_post);
+    add(server, "/api/mic-lip-vowel",   HTTP_POST, handle_mic_lip_vowel_post);
+    add(server, "/api/mic-lip-vowel-debug", HTTP_POST, handle_mic_lip_vowel_debug_post);
     add(server, "/api/barge-in",        HTTP_POST, handle_barge_in_enabled_post);
+    add(server, "/api/proximity",       HTTP_GET,  handle_proximity_get);
+    add(server, "/api/proximity",       HTTP_POST, handle_proximity_post);
+    add(server, "/api/led-conv",        HTTP_GET,  handle_led_conv_get);
+    add(server, "/api/led-conv",        HTTP_POST, handle_led_conv_post);
     add(server, "/api/battery-gauge",   HTTP_POST, handle_battery_gauge_post);
     add(server, "/api/startup-arpeggio",HTTP_POST, handle_startup_arpeggio_post);
     add(server, "/api/servo-enabled",   HTTP_POST, handle_servo_enabled_post);
@@ -2156,6 +2379,8 @@ void register_handlers(httpd_handle_t server, const config::DeviceConfig& curren
     add(server, "/api/gemini-model",    HTTP_POST, handle_gemini_model_post);
     add(server, "/api/gemini-voice",    HTTP_POST, handle_gemini_voice_post);
     add(server, "/api/conv-headers",     HTTP_POST, handle_conv_headers_post);
+    add(server, "/api/agent-url",        HTTP_POST, handle_agent_url_post);
+    add(server, "/api/agent-token",      HTTP_POST, handle_agent_token_post);
     add(server, "/api/settings",        HTTP_GET,  handle_settings_get);
     add(server, "/api/settings",        HTTP_POST, handle_settings_post);
     add(server, "/api/reboot-required", HTTP_GET,  handle_reboot_required_get);
@@ -2409,15 +2634,17 @@ void set_sano_weights_sink(SanoWeightsSink sink)
 
 const char* sano_fetch_start_async(const std::string& release, const std::string& file)
 {
-    if (g_mutex == nullptr) return "not ready";
-    if (!g_wifi_connected.load()) return "sta not connected";
     {
-        // エンジンが入っていないビルドでは 654 KB を取りに行く前に断る。
-        xSemaphoreTake(g_mutex, portMAX_DELAY);
+        // エンジンが入っていないビルドでは 654 KB を取りに行く前に断る (getter は
+        // 起動時登録のみなので g_mutex 無しでも読める)。
+        const bool locked = g_mutex != nullptr;
+        if (locked) xSemaphoreTake(g_mutex, portMAX_DELAY);
         SanoWeightsStatusGetter getter = g_sano_weights_status_getter;
-        xSemaphoreGive(g_mutex);
+        if (locked) xSemaphoreGive(g_mutex);
         if (getter && !getter().supported) return "sanoTTS engine is not built into this firmware";
     }
+    // 取得は STA (Wi-Fi 設定サービス) が前提。BLE のみの機体では STA が無い。
+    if (g_mutex == nullptr || !g_wifi_connected.load()) return "sta not connected";
     xSemaphoreTake(g_mutex, portMAX_DELAY);
     if (g_sano_fetch_state == SanoFetchState::Running) {
         xSemaphoreGive(g_mutex);
@@ -2447,19 +2674,20 @@ const char* sano_fetch_start_async(const std::string& release, const std::string
 
 std::string sano_status_json()
 {
-    SanoWeightsStatusGetter getter;
-    SanoFetchState state = SanoFetchState::Idle;
-    std::string release, file;
-    const char* err = nullptr;
-    if (g_mutex != nullptr) {
-        xSemaphoreTake(g_mutex, portMAX_DELAY);
-        getter = g_sano_weights_status_getter;
-        state = g_sano_fetch_state;
-        release = g_sano_fetch_release;
-        file = g_sano_fetch_file;
-        err = g_sano_fetch_error;
-        xSemaphoreGive(g_mutex);
-    }
+    // g_mutex は Wi-Fi 設定サービス (httpd) の起動時に作られる。BLE だけで使って
+    // いる機体 (Wi-Fi 未設定 / ESP-NOW モード) では nullptr のままなので、その場合は
+    // ロックせずに読む: getter / sink は起動時に一度登録されるだけで、取得ジョブの
+    // 状態も (ジョブは g_mutex 無しでは走らない) Idle のまま変わらない。
+    // 以前は g_mutex が無いと既定値 (supported=false) を返していて、BLE 側に
+    // 「sanoTTS エンジンが入っていません」と誤表示していた (StopWatch v0.14.3)。
+    const bool locked = g_mutex != nullptr;
+    if (locked) xSemaphoreTake(g_mutex, portMAX_DELAY);
+    SanoWeightsStatusGetter getter = g_sano_weights_status_getter;
+    const SanoFetchState state = g_sano_fetch_state;
+    std::string release = g_sano_fetch_release;
+    std::string file = g_sano_fetch_file;
+    const char* err = g_sano_fetch_error;
+    if (locked) xSemaphoreGive(g_mutex);
     const SanoWeightsStatus st = getter ? getter() : SanoWeightsStatus{};
     char head[160];
     std::snprintf(head, sizeof(head), R"({"supported":%s,"loaded":%s,"stored":%u,"capacity":%u,"fetch":{"state":"%s")",
@@ -2505,19 +2733,24 @@ const char* sano_command_json(std::string_view json)
             err = sano_fetch_start_async(rel->valuestring, file->valuestring);
         }
     } else if (std::strcmp(op->valuestring, "clear") == 0) {
-        SanoWeightsSink sink;
-        if (g_mutex != nullptr) {
-            xSemaphoreTake(g_mutex, portMAX_DELAY);
-            sink = g_sano_weights_sink;
-            if (g_sano_fetch_state != SanoFetchState::Running) g_sano_fetch_state = SanoFetchState::Idle;
-            xSemaphoreGive(g_mutex);
-        }
+        // 同上: BLE のみの機体では g_mutex が無い。sink は起動時登録のみなので
+        // ロック無しで読んでよい。
+        const bool locked = g_mutex != nullptr;
+        if (locked) xSemaphoreTake(g_mutex, portMAX_DELAY);
+        SanoWeightsSink sink = g_sano_weights_sink;
+        if (g_sano_fetch_state != SanoFetchState::Running) g_sano_fetch_state = SanoFetchState::Idle;
+        if (locked) xSemaphoreGive(g_mutex);
         err = sink ? sink(nullptr, 0) : "sanotts sink not ready";
     } else {
         err = "unknown op";
     }
     cJSON_Delete(root);
     return err;
+}
+
+void set_proximity_status_getter(ProximityStatusGetter getter)
+{
+    g_proximity_status_getter = std::move(getter);
 }
 
 void set_sano_weights_status_getter(SanoWeightsStatusGetter getter)

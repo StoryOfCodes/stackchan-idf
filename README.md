@@ -38,21 +38,66 @@ Pages サイトに反映されます。
   接続。マイク入力 → 応答音声 → 口パク連動。半二重 CoreS3 では発話中マイクを止め、
   応答中は LCD タップ / 頭タッチ (Si12T) で barge-in 可能。サーバー側 VAD で
   ターン検出。OpenAI / Gemini ではツール (`set_expression` / `set_head_pose` /
-  `speak_katakoto`) で表情・首振り・カタコト声を制御、XiaoZhi は感情を表情にマップ。
-  応答テキストは吹き出しに進行表示。
+  `speak_katakoto`) で表情・首振り・カタコト声を制御 (XiaoZhi では MCP 経由。加えて感情を表情にマップ)。
+  システム プロンプト (組み込み、または設定ページの「システム プロンプト」) は OpenAI / Gemini に
+  加えて XiaoZhi にも接続時に送ります (公式サーバーは無視。自前の XiaoZhi サーバーで受け取る改造を
+  入れると、サーバー側の人格設定の代わりに機体の人格で話します)。
+  応答テキストは吹き出しに進行表示。会話の進み具合は画面右上のバッジに出ます
+  (待受中 → 聞き取り中 → 応答待ち → ツール実行中 / エージェント待ち → 応答中、接続中 / 再接続中 / 接続エラー)。
+- **会話中のお手伝いツール** (OpenAI / Gemini / XiaoZhi): 話しかけるだけで次のことができます
+  (XiaoZhi では機体が MCP サーバーとしてツールを公開し、サーバー側の LLM が呼びます。
+  サーバーの Intent 設定が function_call である必要があります)。
+  - 「いま何時？」→ 機体の時計 (Wi-Fi 接続時に自動で合う) で答えます
+  - 「電池どれくらい？」「近くに手ある？」→ 電池残量・近接センサー・稼働時間・LT
+    タイマー残りを答えます
+  - 「〇〇を覚えておいて」「〇〇って何だった？」「〇〇は忘れて」→ 機体内に保存
+    (32 件・各 500 文字まで、再起動しても残ります)
+  - 「N 分後に教えて」→ 時間が来たら吹き出しと声でお知らせ (1 件まで。会話セッション中は
+    吹き出しのみ)
+  - 「3 分のタイマーをセット」「タイマー止めて」「あと何分？」→ LT タイマー (本体の LT タブと同じ。
+    画面に残り時間、残り 1 分・終了・超過をお知らせ。会話中はスタックチャンが自分の声で知らせます)
+  - 「音量上げて / 下げて」「ミュート」「ミュート解除」「音量 50 にして」→ スピーカー音量
+    (設定ページのスライダーと同じ値で保存。ミュートは本体の角タップと同じで再起動すると解除)
+  - 「〇〇を調べて」「〇〇に聞いておいて」→ 家の PC で動くエージェント サーバー
+    ([tools/stackchan-agent](tools/stackchan-agent/README.md)、Claude Code を裏で動かす)
+    に依頼し、数十秒後に届いた答えをスタックチャンの口調で話します (右上バッジは
+    「エージェント待ち」)。設定ページ (Wi-Fi) の「会話」タブで「エージェント サーバー
+    URL」と「トークン」を入れて再起動すると有効になります (URL が空なら無効)。
+    LAN / Tailscale 内だけで使う前提の平文 HTTP です。
 - **アバター描画**: M5GFX で 30 fps。呼吸 / saccade / blink、6 表情 (Neutral / Happy
   / Sad / Angry / Doubt / Sleepy)。**Avatar DSL** (`.avdsl` ソース → `.avbc` バイトコード)
   で顔のレイアウトとアニメーションを差し替え可能 (BLE / Wi-Fi 経由でライブ更新)。
 - **マイク連動口パク (lip sync)**: FFT + 帯域 log + spectral flux で開口度推定、
-  雑音床 EWMA AGC で環境ノイズに追従。
+  雑音床 EWMA AGC で環境ノイズに追従。さらに声のフォルマント (共鳴周波数) から
+  「あいうえお」を推定し、母音ごとに口の開きと横幅を変えます (あ = 大きく開く、
+  い = 横に平たく、う = 小さくすぼめる、え = 半開き、お = 丸く)。子音や息の部分は
+  声の大きさで小さく開閉。設定ページ (BLE / Wi-Fi) の「母音に合わせて口の形を変える」
+  で OFF にすると従来の大きさだけの口パクに戻ります (再起動で反映)。Wi-Fi 設定ページの
+  「聞き取った母音を吹き出しに表示する (デバッグ)」を ON にすると、認識した母音が
+  吹き出しに出ます (即時反映)。
 - **サーボ**: SCS0009 yaw + pitch を UART1 (1 Mbps) で制御。台形速度
   プロファイル `PathGenerator`、駆動時のみトルク有効化。ボード別レンジ
   キャリブレーション (ServoLimits) を NVS 保存。
 - **スピーカー / オーディオ**: 起動音 (C5–E5–G5、設定で OFF 可)、jtts ランダム
   babble、AAC 録音再生、BLE オーディオ ストリーム、Wi-Fi RTP (L16 / μ-law / AAC) 受信。
   音量は **0..200%** をライブ制御 (BLE / Wi-Fi / 本体 UI)。
+- **Wi-Fi RTP 音声受信**: 機体の UDP **6970** に L16 (48 kHz mono) / μ-law、**6972** に AAC
+  を送ると、約 200 ms 遅れで再生します (受信中は Wi-Fi のパワーセーブを切り、送受の
+  クロック差は再生側で ±0.5 % 以内のレート補正で吸収)。送信側はクロック駆動で送る
+  GStreamer を推奨:
+  ```sh
+  gst-launch-1.0 pulsesrc ! audioconvert ! audioresample \
+    ! "audio/x-raw,rate=48000,channels=1,format=S16BE" \
+    ! rtpL16pay pt=97 mtu=1400 ! udpsink host=stackchan-XXXXXX.local port=6970
+  ```
+  ffmpeg の `-re` はペーシングが粗く (実測で 2 % 速い)、開始時のバーストと合わせて
+  たまに音が飛ぶことがあります。μ-law (PT 0、8 kHz) は帯域が小さいので無線が弱い環境向け。
 - **NeoPixel**: nekomimi 用 LED ストリップ アニメーション (虹 / 単色 / リップシンク
-  レベルメーター モード)。
+  レベルメーター モード)。会話モードでは画面右上のステータスに合わせて光り方が変わります
+  (既定: 聞き取り中 = 緑で点灯、応答待ち / ツール実行中 / エージェント待ち = 青が回転、
+  応答中 = オレンジが口の動きに連動。待受中は通常の設定どおり)。各状態のパターン
+  (通常どおり / 点灯 / 呼吸 / 回転 / 点滅 / 口連動) と色は Wi-Fi 設定ページの「ネコミミ LED」
+  の下で変更でき、即時反映です。
 - **LT タイマー**: 発表時間アシスト。残り N 秒で予告 → 時刻ぴったり → 超過繰返し
   アナウンス (jtts)。
 - **オンデバイス UI**:
@@ -78,6 +123,52 @@ Pages サイトに反映されます。
   - **Wi-Fi ローカル ファイル**: settings_wifi.html で `.bin` をアップロード
   - **Wi-Fi デバイス側 fetch** (v0.7.4+): `POST /api/ota/release {tag}` で device
     自身が GitHub Pages から自分のボード用バイナリをダウンロード → 適用 (STA 必要)
+  - **リリース チャンネル** (v0.15+): tag は `vX.Y.Z` (正式) / `vX.Y.Z-rc.N` /
+    `vX.Y.Z-beta.N` / `vX.Y.Z-alpha.N` (alpha は CoreS3 / AtomS3R のみ)。Web Flasher と
+    設定ページの「チャンネル」で表示範囲を選ぶ (既定は正式のみ)。`?channel=alpha` で
+    Web Flasher を開くとアルファが選べる。仕様は
+    [docs/adr-002-release-channels.md](docs/adr-002-release-channels.md)
+
+## 動作モードと機能の対応
+
+動作モード (`operation_mode`、設定ページ / 本体 UI で選択・再起動で反映) によって、
+起動する機能が変わります。マイク・スピーカー (I2S) と Wi-Fi を取り合う機能は排他です。
+○ = 動く、△ = 条件付き、× = 起動しない。
+
+| 機能 | マイク口パク<br>(MicLipSync) | JTTS ランダム発話<br>(JttsRandom) | 会話応答<br>(Conversation) | ローカル音声認識<br>(AsrLocal) | ESP-NOW リモコン / 姿勢配信<br>(EspNowRemote / Sender) |
+|---|:-:|:-:|:-:|:-:|:-:|
+| AI 音声対話 (OpenAI / Gemini / XiaoZhi) | × | × | ○ | × | × |
+| 会話中のお手伝いツール (時刻 / 状態 / 記憶 / タイマー) | × | × | ○ (OpenAI / Gemini / XiaoZhi=MCP) | × | × |
+| エージェントへの依頼 (ask_agent、家の PC の Claude Code) | × | × | ○ (OpenAI / Gemini は機体から直接、XiaoZhi はサーバー側で実行。エージェント サーバー URL 設定時) | × | × |
+| jtts ランダム発話 (独り言) | × | ○ | × | × | × |
+| マイク連動口パク (lip sync) | ○ | × | × | × (マイクは ASR が占有) | × |
+| ウェイクワード (esp-sr WakeNet) | × | × | × | ○ | × |
+| **Wi-Fi RTP 音声受信** (UDP 6970 / 6972) | ○ | ○ | × (会話と排他) | ○ (想定外・未検証) | × |
+| BLE オーディオ ストリーム | ○ | ○ | × (会話と排他) | ○ | ○ |
+| 吹き出し / MCP `say` (jtts 発話) | ○ | ○ | △ 会話セッション中は会話側が優先 | ○ | ○ |
+| HMM / sanoTTS ボイスのロード | ○ | ○ | ○ | △ HMM のみ (単位ボイスは RAM 節約で省略) | × |
+| 表情サイクル・近接センサー反応 | ○ | ○ | △ セッション接続前のみ (接続後は停止) | ○ | ○ |
+| ランダム ポーズ・なでなで・振動反応 | ○ | ○ | △ 会話の待機中のみ | ○ | △ 頭部は ESP-NOW が駆動 (ポーズ系は停止、表情・吹き出しは動く) |
+| ダンス | ○ | ○ | ○ | × | × |
+| LT タイマー | ○ | ○ | ○ | ○ | ○ |
+| カメラ / QR (CoreS3) | ○ | ○ | ○ | × (RAM を ASR に回す) | ○ |
+| BLE 設定 | ○ | ○ | ○ | ○ | ○ |
+| Wi-Fi STA 接続・HTTP 設定ページ・mDNS・MCP | ○ | ○ | ○ | ○ | × (Wi-Fi は固定チャネル、AP 非接続) |
+| OTA: BLE 転送 | ○ | ○ | ○ | ○ | ○ |
+| OTA: リリース取得 (機体が Wi-Fi で取得) | ○ | ○ | ○ | ○ | × |
+| ESP-NOW 受信 / 配信 | × | × | × | × | ○ |
+
+補足:
+- RTP 受信・BLE オーディオ ストリームは、設定「RTP 受信」が ON で、かつ会話応答モードでない
+  ときに動きます (会話バックエンドとスピーカー / I2S を共有できないため)。`atoms3` (PSRAM なし)
+  は RTP / 会話非対応のスリム ビルドです。
+- 会話応答モードでは、サーバーとのセッションが確立すると独り言・表情サイクル・近接反応が止まり、
+  待機 (聞き取り) 中だけランダム ポーズとなでなでが動きます。Wi-Fi 未接続などでセッションが
+  無い間は他モードと同じように動きます。
+- ESP-NOW の 2 モードは Wi-Fi を固定チャネルで使うため、AP に接続する機能 (HTTP 設定、
+  リリース取得、MCP、RTP) はすべて起動しません。設定変更は BLE から行ってください。
+- 各機能のボード対応は「対応ボード」を参照 (例: 近接センサーは CoreS3、ウェイクワードは
+  CoreS3 内蔵マイクのみ)。
 
 ## ハードウェア (CoreS3 + Stack-chan ベースの場合)
 
@@ -145,6 +236,7 @@ OpenAI / Gemini の API キーはビルドに埋め込まず、BLE / Wi-Fi 設�
 │   ├── scs_servo/          SCS0009 ドライバ + PathGenerator (台形速度)
 │   ├── jtts/               日本語カタコト TTS (babble / speak_katakoto / LT 通知)
 │   ├── conversation/       AI 音声対話クライアント (OpenAI / Gemini / XiaoZhi)
+│   ├── lipsync_dsp/        マイク口パク用の母音検出 (LPC フォルマント解析 + 小さな MLP)
 │   ├── config_service/     BLE GATT 設定サービス + NVS + OTA + X25519/AES-GCM
 │   ├── wifi_config_service/ Wi-Fi HTTP 設定 + 内蔵 Web ページ + release OTA
 │   ├── telegram/           Telegram Bot API (TLS) 通知クライアント (oss)
@@ -157,7 +249,10 @@ OpenAI / Gemini の API キーはビルドに埋め込まず、BLE / Wi-Fi 設�
 │                           captive_portal, device_ui, atom_status, wifi_sta
 ├── patches/                upstream-targeted patches
 ├── tools/                  apply-m5-patches.sh, monitor_log.py, settings.html,
-│                           avatar_dsl/ (コンパイラ + WASM 連携)
+│                           avatar_dsl/ (コンパイラ + WASM 連携),
+│                           stackchan-agent/ (ask_agent の委譲先サーバー, Bun + Claude Code)
+│                           xiaozhi-mon/ (会話サーバーの状態とログをブラウザで見るモニター)
+│                           vowel-lipsync/ (母音検出のリファレンス実装 + 学習 + データ生成)
 ├── assets/                 .avdsl ソース (default_face, omega_mouth, aokko_face)
 ├── partitions.csv          OTA 配置 (ota_0 / ota_1 / nvs / storage)
 ├── sdkconfig.defaults*     共通 + ボード別 (.cores3 / .atoms3r / .atoms3 / .stopwatch)
@@ -168,7 +263,7 @@ OpenAI / Gemini の API キーはビルドに埋め込まず、BLE / Wi-Fi 設�
 
 このリポジトリの自前ソース (`components/board`, `components/scs_servo`, `components/avatar`,
 `components/avatar_vm`, `components/jtts`, `components/conversation`,
-`components/config_service`, `components/wifi_config_service`,
+`components/lipsync_dsp`, `components/config_service`, `components/wifi_config_service`,
 `components/telegram`, `main`, `tools`) は
 **Boost Software License 1.0** ([LICENSE](LICENSE)) の下で配布されます。
 

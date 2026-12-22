@@ -5,12 +5,19 @@ name: Build and Release Firmware
 # dispatch is supported too for smoke-testing the CI without cutting a tag.
 #
 # Layout (2026-06 onwards):
-#   1. `build` job runs 4× in parallel (matrix on board), each shard does
-#      its own checkout + env init + ccache-warmed build + zip + artifact
-#      upload. Per-shard ccache cache survives across runs and pulls main
-#      branch hits even on a fresh tag, keeping compile time ~30 s after
-#      the first warm-up.
-#   2. `release` job (needs: build) downloads the 4 artifacts and attaches
+#   0. `plan` job derives the version / release channel / board list from
+#      the tag (script/release_channels.py). Channels (2026-09):
+#        vX.Y.Z-alpha.N → alpha  (cores3 + atoms3r only, GitHub pre-release)
+#        vX.Y.Z-beta.N  → beta   (all boards, pre-release)
+#        vX.Y.Z-rc.N    → rc     (all boards, pre-release)
+#        vX.Y.Z         → stable (all boards, becomes "Latest")
+#      A tag that doesn't match this grammar fails the run before building.
+#   1. `build` job runs once per board in parallel (matrix from `plan`),
+#      each shard does its own checkout + env init + ccache-warmed build +
+#      zip + artifact upload. Per-shard ccache cache survives across runs
+#      and pulls main branch hits even on a fresh tag, keeping compile time
+#      ~30 s after the first warm-up.
+#   2. `release` job (needs: build) downloads the artifacts and attaches
 #      them to a single GitHub Release in one go. Only runs on tag pushes.
 #
 # Previously the build was one sequential job to avoid paying the Docker
@@ -35,17 +42,52 @@ permissions:
   contents: write
 
 jobs:
+  plan:
+    name: Plan (version / channel / boards)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      channel: ${{ steps.plan.outputs.channel }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      boards: ${{ steps.plan.outputs.boards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: script
+      - id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION=${GITHUB_REF#refs/tags/}
+            # Refuse typos like v0.15.0-alpha1 before spending 4 build VMs.
+            python3 script/release_channels.py --tag "$VERSION" validate
+          else
+            VERSION="dev-${GITHUB_SHA::8}"
+          fi
+          CHANNEL=$(python3 script/release_channels.py --tag "$VERSION" channel)
+          PRERELEASE=$(python3 script/release_channels.py --tag "$VERSION" prerelease)
+          BOARDS=$(python3 script/release_channels.py --tag "$VERSION" boards)
+          {
+            echo "version=$VERSION"
+            echo "channel=$CHANNEL"
+            echo "prerelease=$PRERELEASE"
+            echo "boards=$BOARDS"
+          } >> "$GITHUB_OUTPUT"
+          echo "Version: $VERSION  channel: $CHANNEL  prerelease: $PRERELEASE  boards: $BOARDS"
+
   build:
     name: Build ${{ matrix.board }}
+    needs: plan
     runs-on: ubuntu-latest
     strategy:
       # Don't kill sibling shards on one board's failure — we still want
       # to know which other boards built OK so we can rerun only the bad
-      # one. The aggregating release job below depends on all four
+      # one. The aggregating release job below depends on all of the
       # artifacts though, so a partial success still won't publish.
       fail-fast: false
       matrix:
-        board: [cores3, atoms3r, atoms3, stopwatch]
+        board: ${{ fromJSON(needs.plan.outputs.boards) }}
     container:
       # Pinned to v5.5 to match local development. v6.0 dropped the built-in
       # `json` (cJSON) component in favour of an IDF component-manager
@@ -112,16 +154,11 @@ jobs:
         id: version
         shell: bash
         run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            VERSION=${GITHUB_REF#refs/tags/}
-          else
-            VERSION="dev-${GITHUB_SHA::8}"
-          fi
+          # Resolved once in the `plan` job so every shard and the release
+          # job agree on the string (it's also stamped into esp_app_desc).
+          VERSION="${{ needs.plan.outputs.version }}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Version: $VERSION"
-          BUILD_DATE=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
-          echo "build_date=$BUILD_DATE" >> "$GITHUB_OUTPUT"
-          echo "Build date: $BUILD_DATE"
+          echo "Version: $VERSION (channel ${{ needs.plan.outputs.channel }})"
 
       - name: Pin PROJECT_VER for the build
         # `tools/apply-m5-patches.sh` modifies the M5Unified submodule's
@@ -186,21 +223,43 @@ jobs:
 
   release:
     name: Create GitHub Release
-    needs: build
+    needs: [plan, build]
     # Only attach to a Release on actual tag pushes — manual dispatch runs
-    # just build the artifacts and stop. The 4 matrix shards all upload
+    # just build the artifacts and stop. The matrix shards all upload
     # their own artifact; this job aggregates them.
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
-      - name: Extract version
+      - uses: actions/checkout@v4
+        with:
+          # Full history + tags: release_notes.py finds the previous tag for
+          # the "変更点 (vX.Y.Z から)" range and falls back to the commit list
+          # when docs/releases/<tag>.md is absent.
+          fetch-depth: 0
+          sparse-checkout: |
+            script
+            docs/releases
+
+      - name: Extract version / write release notes
         id: version
         shell: bash
         run: |
-          VERSION=${GITHUB_REF#refs/tags/}
+          VERSION="${{ needs.plan.outputs.version }}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           BUILD_DATE=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
-          echo "build_date=$BUILD_DATE" >> "$GITHUB_OUTPUT"
+          # Body = hand-written docs/releases/<tag>.md (主要変更点) or the
+          # commit list since the previous tag, plus the per-channel banner,
+          # the boards actually built and the standing install notes. No
+          # fixed feature list and no internal jargon — see the script.
+          python3 script/release_notes.py \
+            --tag "$VERSION" \
+            --boards '${{ needs.plan.outputs.boards }}' \
+            --repo "$GITHUB_REPOSITORY" \
+            --commit "$GITHUB_SHA" \
+            --build-date "$BUILD_DATE" \
+            --idf v5.5.5 > release_notes.md
+          echo "=== release_notes.md ==="
+          cat release_notes.md
 
       - name: Download all firmware artifacts
         uses: actions/download-artifact@v4
@@ -211,78 +270,17 @@ jobs:
           merge-multiple: true
 
       - name: Create / update Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
-          files: |
-            firmware-${{ steps.version.outputs.version }}-cores3.zip
-            firmware-${{ steps.version.outputs.version }}-atoms3r.zip
-            firmware-${{ steps.version.outputs.version }}-atoms3.zip
-            firmware-${{ steps.version.outputs.version }}-stopwatch.zip
-          body: |
-            # Stack-chan Firmware ${{ steps.version.outputs.version }}
-
-            Stack-chan firmware (M5Stack CoreS3 / AtomS3R / AtomS3 / StopWatch 四方対応)。
-
-            ## 対応ボード
-            - **CoreS3 + M5/Takao ベース** (`firmware-${{ steps.version.outputs.version }}-cores3.zip`、16 MB flash / Quad PSRAM)
-            - **AtomS3R + Atomic ECHO BASE** "アトムニャン" (`firmware-${{ steps.version.outputs.version }}-atoms3r.zip`、8 MB flash / Octal PSRAM)
-            - **AtomS3 + Atomic ECHO BASE** slim プロファイル (`firmware-${{ steps.version.outputs.version }}-atoms3.zip`、8 MB flash / PSRAM なし)
-            - **M5 StopWatch (C152)** 円形 AMOLED 466×466 + ES8311 + BMI270 + RX8130CE + 振動モータ (`firmware-${{ steps.version.outputs.version }}-stopwatch.zip`、16 MB flash / Octal PSRAM)
-
-            PSRAM モードは bootloader レベルで確定するため、ボードごとに別 firmware です。
-
-            ## パーティション構成 (ADR-001)
-            このリリースから flash の構成が変わりました (Recovery アプリ + 拡張パーティションテーブル)。
-            旧構成 (2 面 OTA) の機体には **USB での初回書き込みが必要** で、BLE / Wi-Fi の OTA では
-            移行できません。書き込むと保存済みの顔データ・HMM ボイス・sanoTTS の重みは消えます
-            (Wi-Fi などの設定は残ります。結合イメージ `firmware-<ver>-<board>.bin` を 0x0 に書く場合は
-            設定も消えます)。以後の更新は Recovery 経由で行われます (設定ページからの release 取得、
-            BLE / HTTP アップロード)。ZIP の `flash_manifest.json` に各イメージの書き込み位置があります。
-
-            ## Features
-            - **OpenAI Realtime API / Google Gemini Live API** どちらかでリアルタイム音声会話
-            - **BLE 経由の設定 / プロビジョニング** (X25519 + AES-256-GCM 暗号化セッション)
-            - **BLE OTA アップデート**(再ビルド不要で次回からはブラウザから直接書き込み)
-            - **jtts 音声合成**: フォルマント / 単位連結 (TD-PSOLA) / **HMM (hts_engine)** の
-              3 エンジン。HMM ボイス (.htsvoice) は設定ページからアップロード、または
-              「サーバーから取得」で配布ボイス (Mei, CC BY 3.0) を直接インストール (16 MB ボード)
-            - **jtts ボイス カスタマイズ**(声・フレーズ・エンジンを設定画面から変更)
-            - **タッチセンサによる barge-in / なでなで応答** (CoreS3 のみ)
-            - 第三者ライセンス / 帰属表示: <https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/licenses.html>
-
-            ## Installation
-
-            ### Web Flasher (Chrome / Edge)
-            <https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/>
-            にアクセスして本リリースを選択し、ボードを選んでから書き込んでください。
-
-            ### コマンドラインから初回書き込み
-            1. ボードに合った ZIP (`-cores3` / `-atoms3r` / `-atoms3` / `-stopwatch`) をダウンロード・展開
-            2. esptool で書き込み (結合イメージ。NVS 設定も初期化される):
-               ```bash
-               esptool.py --chip esp32s3 --port /dev/ttyACM0 --baud 460800 write_flash \
-                 0x0 firmware-${{ steps.version.outputs.version }}-<board>.bin
-               ```
-               設定を残したい場合は ZIP を展開して `flash_args` の一覧どおりに個別に書き込む:
-               ```bash
-               esptool.py --chip esp32s3 --port /dev/ttyACM0 --baud 460800 write_flash @flash_args
-               ```
-
-            ### OTA(既に ADR-001 構成で動いている場合)
-            1. <https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/settings.html>
-            2. BLE 接続後「ファームウェア更新 (OTA)」でリリースを選ぶと、機体が Recovery で
-               再起動して Wi-Fi で取得します (約 30 秒)。Wi-Fi が無い場合は同梱の
-               `stackchan_idf.bin` を選ぶと BLE で転送します (4〜5 分)
-
-            ## Build Information
-            - **ESP-IDF**: v5.5.5
-            - **Target**: ESP32-S3
-            - **Build Date**: ${{ steps.version.outputs.build_date }}
-            - **Commit**: ${{ github.sha }}
-
-            ## Full Changelog
-            https://github.com/${{ github.repository }}/commits/${{ github.ref_name }}
+          # Whatever boards this channel built (alpha = 2, others = 4).
+          files: firmware-${{ steps.version.outputs.version }}-*.zip
+          fail_on_unmatched_files: true
+          # Pre-release tags never become "Latest": the Releases page, the
+          # /releases/latest redirect and the pre-release badge all follow
+          # the channel derived from the tag.
+          prerelease: ${{ needs.plan.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.plan.outputs.prerelease != 'true' }}
+          body_path: release_notes.md
           draft: false
-          prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

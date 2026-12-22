@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 #include <M5Unified.h>
@@ -22,6 +23,7 @@
 #include <nvs_flash.h>
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
+#include <cJSON.h>
 
 #if CONFIG_STACKCHAN_AUDIO_STREAM_ENABLED
 #include "audio_stream_sink.hpp"
@@ -201,6 +203,22 @@ extern "C" void app_main()
     // This is how the esp-aes "Failed to allocate memory" finally gets a
     // number attached — register before anything else can fail.
     stackchan::app::diag_register_alloc_fail_hook();
+
+    // cJSON を PSRAM から割り当てる。XiaoZhi の MCP tools/list 応答 (11 ツール分の
+    // スキーマ木 + 直列化文字列) やサーバー応答の解析が内部 RAM を一時的に 10 KiB
+    // 以上食い、直後の TLS 送信 (esp-aes の DMA 確保) が失敗して再接続ループに陥った
+    // (2026-10-16、稼働 1 h 後の再接続で毎回失敗)。cJSON の木は flash 操作中に
+    // 触られないので PSRAM で問題ない。PSRAM が尽きたときだけ内部 RAM に落とす。
+    {
+        static cJSON_Hooks hooks{
+            [](size_t sz) -> void* {
+                void* p = heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                return p != nullptr ? p : std::malloc(sz);
+            },
+            [](void* p) { std::free(p); },
+        };
+        cJSON_InitHooks(&hooks);
+    }
 
     // ADR-001: 拡張パーティションテーブルを読み、storage / voice / model / main を
     // esp_partition に登録する。storage を触る前、かつ esp_ota_get_running_partition()
@@ -657,6 +675,13 @@ extern "C" void app_main()
     g_state->led.gradient_period_ds.store(
         cfg.led_gradient_period_ds == 0 ? 1 : cfg.led_gradient_period_ds,
         std::memory_order_relaxed);
+    g_state->led.conv_sync_enabled.store(cfg.led_conv_sync_enabled, std::memory_order_relaxed);
+    g_state->led.conv_listen_pattern.store(cfg.led_conv_listen_pattern, std::memory_order_relaxed);
+    g_state->led.conv_listen_color.store(cfg.led_conv_listen_color, std::memory_order_relaxed);
+    g_state->led.conv_work_pattern.store(cfg.led_conv_work_pattern, std::memory_order_relaxed);
+    g_state->led.conv_work_color.store(cfg.led_conv_work_color, std::memory_order_relaxed);
+    g_state->led.conv_talk_pattern.store(cfg.led_conv_talk_pattern, std::memory_order_relaxed);
+    g_state->led.conv_talk_color.store(cfg.led_conv_talk_color, std::memory_order_relaxed);
     // Mic lip-sync calibration: seed atomics from NVS. The mic task reads
     // them every loop iteration so slider changes take effect immediately.
     g_state->mic_lip.input_gain_pct.store(
@@ -671,8 +696,26 @@ extern "C" void app_main()
                                  std::memory_order_relaxed);
     g_state->mic_lip.agc_enabled.store(cfg.mic_lip_agc_enabled,
                                        std::memory_order_relaxed);
+    g_state->mic_lip.vowel_enabled.store(cfg.mic_lip_vowel_enabled,
+                                         std::memory_order_relaxed);
+    g_state->mic_lip.vowel_debug.store(cfg.mic_lip_vowel_debug,
+                                       std::memory_order_relaxed);
     g_state->barge_in_enabled.store(cfg.barge_in_enabled,
                                     std::memory_order_relaxed);
+    g_state->proximity.enabled.store(cfg.proximity_enabled, std::memory_order_relaxed);
+    g_state->proximity.near_threshold.store(cfg.proximity_near, std::memory_order_relaxed);
+    g_state->proximity.far_threshold.store(cfg.proximity_far, std::memory_order_relaxed);
+    g_state->proximity.hold_ms.store(cfg.proximity_hold_ms, std::memory_order_relaxed);
+    g_state->proximity.cooldown_s.store(cfg.proximity_cooldown_s, std::memory_order_relaxed);
+    g_state->proximity.available.store(board.proximity_sensor() != nullptr, std::memory_order_relaxed);
+    g_state->proximity.gain.store(cfg.proximity_gain, std::memory_order_relaxed);
+    g_state->proximity.led_freq.store(cfg.proximity_led_freq, std::memory_order_relaxed);
+    g_state->proximity.led_duty.store(cfg.proximity_led_duty, std::memory_order_relaxed);
+    g_state->proximity.led_current.store(cfg.proximity_led_current, std::memory_order_relaxed);
+    g_state->proximity.pulses.store(cfg.proximity_pulses, std::memory_order_relaxed);
+    g_state->proximity.meas_rate.store(cfg.proximity_meas_rate, std::memory_order_relaxed);
+    g_state->proximity.offset.store(cfg.proximity_offset, std::memory_order_relaxed);
+    g_state->proximity.sensor_dirty.store(true, std::memory_order_release);
     stackchan::app::settings_sinks::register_ble_sinks(
         static_cast<std::uint8_t>(board.kind()));
     // BLE OtaControl {"op":"fetch","tag":...}: 機体が自分でリリースを取りに行く。
@@ -906,6 +949,8 @@ extern "C" void app_main()
         .prebuffer_ms = cfg.prebuffer_ms,
         .refill_ms = cfg.refill_ms,
         .extra_headers = cfg.conv_extra_headers.c_str(),
+        .agent_url = cfg.agent_url.c_str(),
+        .agent_token = cfg.agent_token.c_str(),
         .seg_buf = g_conv_seg_buf};
 #else
     (void)api_key; (void)xiaozhi_url; (void)xiaozhi_token;
@@ -1132,7 +1177,9 @@ extern "C" void app_main()
     }
 
     // 起動音はここ (起動確認の後 = 各サブシステム初期化完了後) で鳴らす。
+    // 会話タスクはこのフラグを待ってからマイクを開く (I2S 共有の衝突回避)。
     play_boot_sounds();
+    g_state->boot_sounds_done.store(true, std::memory_order_release);
 
 #if CONFIG_STACKCHAN_QR_TEST_AT_BOOT
     // Phase 1+2 bring-up trigger: spawn a one-shot waiter that defers the
@@ -1217,6 +1264,7 @@ extern "C" void app_main()
         .state = g_state,
         .board = &board,
         .touch = head_touch,
+        .proximity = board.proximity_sensor(),
         .jtts_config_json = cfg.jtts_config_json,
         .has_battery = board.has_battery(),
         .btn_a_toggles_ui = profile.btn_a_toggles_ui,

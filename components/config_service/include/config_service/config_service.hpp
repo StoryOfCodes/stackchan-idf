@@ -167,6 +167,11 @@ struct DeviceConfig {
     // (all providers), e.g. a Cloudflare Access service token in front of a
     // proxied endpoint. Newline-separated "Name: value" lines. Settable over Wi-Fi.
     std::string conv_extra_headers;
+    // Host-side agent (tools/stackchan-agent) the conversation's `ask_agent`
+    // tool delegates to: base URL such as "http://192.168.1.10:8787" (plain
+    // HTTP; LAN or Tailscale) and its bearer token. Empty URL = tool hidden.
+    std::string agent_url;
+    std::string agent_token;
     // Compact JSON describing the avatar face tuning (eye/eyebrow/mouth geometry
     // + face/background colours), as written by the settings UI's avatar editor.
     // Empty → built-in default face. Applied live over BLE and restored at boot.
@@ -234,6 +239,13 @@ struct DeviceConfig {
     // When false, a fixed floor is used (legacy behaviour). Live atomic
     // — takes effect on the next mic frame without reboot.
     bool mic_lip_agc_enabled = true;
+    // When true (default), main/mic_lip_sync_task shapes the mouth from the
+    // detected vowel (formant analysis: open / form per あいうえお); when
+    // false, the mouth height just follows the loudness as before.
+    bool mic_lip_vowel_enabled = true;
+    // Debug aid: show the vowel the mic lip-sync currently hears (あ/い/う/え/お)
+    // in the balloon. Off by default; takes effect immediately.
+    bool mic_lip_vowel_debug = false;
     // Modulate the nekomimi LED brightness with SharedState::mouth_open so the
     // ears pulse along with whatever's driving the avatar's mouth (mic
     // lip-sync, jtts babble, conversation playback, …). Off by default —
@@ -245,6 +257,19 @@ struct DeviceConfig {
     // LevelMeter switches to a 5-step VU-meter rendering up the cat-ear
     // triangle (base pair lit first, apex last). See LipSyncMode above.
     LipSyncMode lip_sync_mode = LipSyncMode::Brightness;
+    // Conversation-status LED feedback (nekomimi). While a conversation is
+    // active the strip mirrors the top-right status badge: 待受中 keeps the
+    // normal led_mode look; the three groups below each pick a pattern +
+    // colour. pattern: 0 = normal (no override), 1 = solid, 2 = breath
+    // (fast), 3 = spin (chase around the strip), 4 = blink, 5 = mouth
+    // (brightness follows mouth_open). Colour is 0x00RRGGBB. All live.
+    bool led_conv_sync_enabled = true;
+    std::uint8_t led_conv_listen_pattern = 1;        // 聞き取り中
+    std::uint32_t led_conv_listen_color = 0x0040FF40u;
+    std::uint8_t led_conv_work_pattern = 3;          // 応答待ち / ツール実行中 / エージェント待ち
+    std::uint32_t led_conv_work_color = 0x002060FFu;
+    std::uint8_t led_conv_talk_pattern = 5;          // 応答中
+    std::uint32_t led_conv_talk_color = 0x00FF8000u;
     // Primary operation mode. See OperationMode above. Defaults to
     // Conversation so a fresh install keeps the historical behaviour
     // (the legacy openai_enabled / jtts_idle_enabled toggles also default
@@ -275,6 +300,30 @@ struct DeviceConfig {
     // The nadenade stroke detector is independent of this flag and stays
     // active either way (it's a deliberate front→mid→back gesture).
     bool barge_in_enabled = false;
+    // Proximity reaction (CoreS3 LTR-553 sensor; ignored on boards without
+    // it). PS counts are reflected IR, 0..2047. Defaults were tuned by hand
+    // on 2026-09-24 with the front-end below (x64 gain, 100 mA, 15 pulses,
+    // 50 ms): ~200 with nothing in front, so near/far sit above that.
+    // (For reference, x16 / 8 pulses gave ~25 idle, ~40 at 10 cm, ~80 at
+    // 5 cm, 1500+ at contact.) near/far form a hysteresis pair (near > far);
+    // hold_ms is how long the reading must stay past a threshold before the
+    // state flips; cooldown_s throttles the reaction. All apply immediately.
+    bool proximity_enabled = true;
+    std::uint16_t proximity_near = 335;
+    std::uint16_t proximity_far = 240;
+    std::uint16_t proximity_hold_ms = 200;
+    std::uint8_t proximity_cooldown_s = 10;
+    // Sensor front-end (調整モード). Indices into the chip's value tables —
+    // see board::Ltr553Proximity::PsConfig for the meaning of each value.
+    // Defaults = the configuration the thresholds above were tuned with
+    // (x64 gain, 100 mA, 100 %, 60 kHz, 15 pulses, 50 ms).
+    std::uint8_t proximity_gain = 2;         // 0 x16, 1 x32, 2 x64
+    std::uint8_t proximity_led_freq = 3;     // 0..7 = 30..100 kHz
+    std::uint8_t proximity_led_duty = 3;     // 0..3 = 25..100 %
+    std::uint8_t proximity_led_current = 4;  // 0..4 = 5/10/20/50/100 mA
+    std::uint8_t proximity_pulses = 15;      // 1..15
+    std::uint8_t proximity_meas_rate = 0;    // 0..6 = 50..2000 ms, 7 = 10 ms
+    std::uint16_t proximity_offset = 0;      // 0..1023 subtracted from raw
     // Operator-configurable device name. Becomes the BLE advertising name AND
     // the source for the mDNS hostname (after RFC-1123 sanitization: lowercase
     // alphanumerics + hyphen). Empty → fall back to the autogenerated
@@ -476,6 +525,17 @@ void set_jtts_say_kana_sink(JttsSayKanaSink sink);
 // link from the official GitHub Releases, so the phone needs no internet.
 // Same job + JSON as HTTP /api/sanotts*. The sink returns nullptr on
 // accept, else an error string (the write then fails at the ATT level).
+// Proximity sensor live reading for BLE chr 0x30 (CoreS3 LTR-553). Plain
+// function pointer (no allocation on the NimBLE host task).
+struct ProximityStatus {
+    bool available = false;
+    bool near = false;
+    bool saturated = false;
+    std::uint16_t raw = 0;
+};
+using ProximityStatusGetter = ProximityStatus (*)();
+void set_proximity_status_getter(ProximityStatusGetter getter);
+
 using SanoTtsStatusGetter = std::string (*)();
 using SanoTtsCommandSink  = const char* (*)(std::string_view json);
 void set_sanotts_status_getter(SanoTtsStatusGetter getter);

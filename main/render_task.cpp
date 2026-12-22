@@ -92,6 +92,54 @@ void draw_mute_badge(RichCanvas& canvas, int x, int y)
     canvas.end_group();
 }
 
+// Conversation-phase badge, top-right. Only in Conversation mode (status !=
+// Disabled). Makes the turn visible: 待受 → 聞き取り中 → 応答待ち → (ツール) →
+// 応答中, plus connection states, so a silent device is explainable at a glance.
+// `right`/`top` are the corner insets (round panels pass a larger inset).
+void draw_conv_status(RichCanvas& canvas, ConvStatus st, int canvas_w, int right, int top)
+{
+    const char* text = nullptr;
+    std::uint16_t dot = canvas.color565(150, 150, 150);
+    const std::uint16_t ok = canvas.color565(80, 220, 120);
+    const std::uint16_t busy = canvas.color565(235, 200, 90);
+    const std::uint16_t live = canvas.color565(90, 170, 255);
+    const std::uint16_t err = canvas.color565(230, 110, 110);
+    switch (st) {
+    case ConvStatus::Disabled: return;
+    case ConvStatus::WaitingWifi: text = "Wi-Fi待ち"; dot = busy; break;
+    case ConvStatus::Connecting: text = "接続中"; dot = busy; break;
+    case ConvStatus::Listening: text = "待受中"; dot = ok; break;
+    case ConvStatus::UserSpeaking: text = "聞き取り中"; dot = live; break;
+    case ConvStatus::Thinking: text = "応答待ち"; dot = busy; break;
+    case ConvStatus::ToolRunning: text = "ツール実行中"; dot = busy; break;
+    case ConvStatus::AgentWaiting: text = "エージェント待ち"; dot = busy; break;
+    case ConvStatus::Talking: text = "応答中"; dot = live; break;
+    case ConvStatus::Yielded: text = "音声再生中"; dot = canvas.color565(150, 150, 150); break;
+    case ConvStatus::Reconnecting: text = "再接続中"; dot = busy; break;
+    case ConvStatus::Error: text = "接続エラー"; dot = err; break;
+    }
+    if (text == nullptr) return;
+
+    const std::uint16_t white = canvas.color565(235, 235, 235);
+    const std::uint16_t black = canvas.color565(0, 0, 0);
+    canvas.setFont(&fonts::lgfxJapanGothic_12);
+    canvas.setTextSize(1);
+    const int text_w = canvas.textWidth(text);
+    constexpr int h = 16, pad = 4, dot_d = 6;
+    const int w = pad + dot_d + 3 + text_w + pad;
+    const int x = canvas_w - right - w;
+    const int y = top;
+
+    canvas.begin_group(x - 1, y - 1, w + 2, h + 2);
+    canvas.fillRoundRect(x, y, w, h, 3, black);
+    canvas.drawRoundRect(x, y, w, h, 3, dot);
+    canvas.fillCircle(x + pad + dot_d / 2, y + h / 2, dot_d / 2, dot);
+    canvas.setTextDatum(lgfx::textdatum_t::middle_left);
+    canvas.setTextColor(white, black);
+    canvas.drawString(text, x + pad + dot_d + 3, y + h / 2);
+    canvas.end_group();
+}
+
 void render_task_entry(void* arg)
 {
     auto& args = *static_cast<RenderTaskArgs*>(arg);
@@ -138,6 +186,7 @@ void render_task_entry(void* arg)
 
     int last_expression = -1;
     std::uint32_t last_balloon_version = 0;
+    std::uint32_t balloon_applied_version = 0; // version of the balloon the avatar is showing
     std::uint32_t last_face_config_version = 0;
     std::uint32_t last_face_bytecode_version = 0;
     std::string balloon_scratch;
@@ -218,6 +267,7 @@ void render_task_entry(void* arg)
             last_expression = expr;
         }
         avatar.set_mouth_open(args.state->face.mouth_open.load(std::memory_order_relaxed));
+        avatar.set_mouth_form(args.state->face.mouth_form.load(std::memory_order_relaxed));
         avatar.set_gaze(args.state->face.gaze_target_h.load(std::memory_order_relaxed),
                         args.state->face.gaze_target_v.load(std::memory_order_relaxed));
 
@@ -225,14 +275,15 @@ void render_task_entry(void* arg)
         if (balloon_version != last_balloon_version) {
             if (args.state->balloon_visible()) {
                 std::uint32_t hold_ms = 0;
-                args.state->snapshot_balloon(balloon_scratch, hold_ms);
+                args.state->snapshot_balloon(balloon_scratch, hold_ms, balloon_applied_version);
                 avatar.set_balloon_text(balloon_scratch, hold_ms);
                 balloon_pending = true;
+                last_balloon_version = balloon_applied_version;
             } else {
                 avatar.clear_balloon();
                 balloon_pending = false;
+                last_balloon_version = balloon_version;
             }
-            last_balloon_version = balloon_version;
         }
 
         // avatar.tick() opens the frame (begin_frame) and draws the face;
@@ -259,11 +310,25 @@ void render_task_entry(void* arg)
             draw_mute_badge(canvas, inset, inset + (gauge_shown ? 22 : 0));
         }
 
+        // Conversation phase badge, top-right (Conversation mode only).
+        {
+            const ConvStatus cs = state->conv.status.load(std::memory_order_relaxed);
+            if (cs != ConvStatus::Disabled) {
+                const int inset = args.circular_display
+                    ? static_cast<int>(canvas_w * (1.0f - 0.70710678f) * 0.5f) + 4
+                    : 6;
+                draw_conv_status(canvas, cs, static_cast<int>(canvas_w), inset, inset);
+            }
+        }
+
         canvas.end_frame();
 
         if (balloon_pending && avatar.is_balloon_done()) {
             balloon_pending = false;
-            args.state->notify_balloon_complete();
+            // Completion of *this* balloon only: if the next one was set in the
+            // meantime (chunk subtitles), the notify is ignored and it gets applied
+            // on the next loop instead of being wiped.
+            args.state->notify_balloon_complete(balloon_applied_version);
         }
 
         // Use vTaskDelay (not vTaskDelayUntil) so the IDLE task on this core

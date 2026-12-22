@@ -560,6 +560,16 @@
         <span>自動ゲイン制御 (AGC) を有効にする</span>
       </label>
       <p class="hint">周辺の雑音レベルを自動追跡して感度を調整します。OFF にすると固定閾値で判定。即時反映（再起動不要）。</p>
+      <label class="toggle-label" for="mic-lip-vowel" style="margin-top:0.5rem">
+        <input type="checkbox" id="mic-lip-vowel">
+        <span>母音に合わせて口の形を変える</span>
+      </label>
+      <p class="hint">声のフォルマント (共鳴周波数) から「あいうえお」を推定し、口の開きと横幅を母音ごとに変えます。OFF にすると声の大きさだけで口を開閉。保存後の再起動で反映されます。</p>
+      <label class="toggle-label" for="mic-lip-vowel-debug" style="margin-top:0.5rem">
+        <input type="checkbox" id="mic-lip-vowel-debug">
+        <span>聞き取った母音を吹き出しに表示する (デバッグ)</span>
+      </label>
+      <p class="hint">母音判定の確認用。認識した「あいうえお」を吹き出しに出します。即時反映（再起動不要）。</p>
 
       <h2 class="section-title" style="margin-top:1rem">jtts ボイス</h2>
       <p class="hint" style="margin-bottom:0.5rem">空欄や変更なしで「保存」を押すと現在の設定は維持されます。</p>
@@ -716,6 +726,14 @@
         無視されます)。<code>|</code> を省くと表示と読みが同じになります。
         例: <code>こんにちは | こんにちわ</code></p>
       <textarea id="jtts-phrases" rows="6" placeholder="こんにちは | こんにちわ&#10;おはよー&#10;..."></textarea>
+      <label for="jtts-phrase-order">発話の順序</label>
+      <select id="jtts-phrase-order">
+        <option value="random">ランダム (毎回どれかを選ぶ)</option>
+        <option value="sequential">連続 (上の行から順に、最後まで行ったら先頭へ)</option>
+      </select>
+      <label for="jtts-prox-phrases" style="margin-top:0.75rem">近接時の発話フレーズ (一行 1 つ、CoreS3)</label>
+      <p class="hint" style="margin:0.2rem 0">手を近づけたときに 1 つ選んで話します (形式は上と同じ)。空なら吹き出しだけ出します。</p>
+      <textarea id="jtts-prox-phrases" rows="3" placeholder="なあに？ | なあに&#10;ちかいよ&#10;..."></textarea>
     </div>
     <div id="lt-section">
       <h2 class="section-title">LT タイムキーパー</h2>
@@ -831,6 +849,12 @@
                 placeholder="CF-Access-Client-Id: xxxxx.access&#10;CF-Access-Client-Secret: yyyyy"></textarea>
       <p class="hint">会話 API への WebSocket 接続に付与する追加ヘッダ。1 行 1 つ「ヘッダ名: 値」。Cloudflare Access のサービストークン等に使用。全プロバイダ共通。保存後の再起動で反映されます。</p>
 
+      <label for="agent-url">エージェント サーバー URL (ask_agent)</label>
+      <input type="text" id="agent-url" maxlength="256" placeholder="http://192.168.1.10:8787 (空欄 = 無効)">
+      <label for="agent-token">エージェント サーバー トークン</label>
+      <input type="password" id="agent-token" maxlength="128" placeholder="（変更しない場合は空欄）">
+      <p class="hint">会話中に「調べて」「〇〇に聞いて」と頼むと、家のパソコンで動くエージェント (tools/stackchan-agent) に依頼して回答を話します。LAN か Tailscale で届く http:// の URL を指定。OpenAI / Gemini のみ。保存後の再起動で反映されます。</p>
+
       <!-- Hidden legacy toggle — operation_mode (selectable in 接続 tab) is
            the real switch now. Kept in the DOM so the refresh/apply JS
            keeps working. -->
@@ -845,6 +869,7 @@
         <span>頭タッチで会話を中断する (バージイン)</span>
       </label>
       <p class="hint">応答再生中にアバター画面 (頭) をタップで AI 応答を中断します。タッチ センサが敏感で誤動作しやすいので、初期値はオフです。なでなで (前→中→後の連続タッチ) は本トグルとは独立で常に有効です。即時反映（再起動不要）。</p>
+      <div id="prox-anchor"></div>
     </div>
   </section><!-- /tab-panel "chat" -->
 
@@ -886,6 +911,23 @@
         <option value="0">輝度 (Brightness)</option>
         <option value="1">レベル メーター (LevelMeter)</option>
       </select>
+
+      <label class="toggle-label" for="led-conv-sync" style="margin-top:1rem">
+        <input type="checkbox" id="led-conv-sync" checked>
+        <span>会話のステータスをネコミミ LED で表す</span>
+      </label>
+      <p class="hint">会話モードで画面右上のステータスに合わせて LED の光り方を変えます。待受中は上の通常設定どおり。各状態で「通常どおり」を選ぶとその状態では切り替えません。明るさは上の「明るさ」が上限。即時反映（再起動不要）。</p>
+      <div id="led-conv-groups" style="display:grid;grid-template-columns:auto 1fr auto;gap:.4rem .6rem;align-items:center;margin-top:.4rem">
+        <span>聞き取り中</span>
+        <select id="led-conv-listen-pattern" class="led-conv-pattern"></select>
+        <input type="color" id="led-conv-listen-color" value="#40ff40" style="width:3.2rem;height:2rem;padding:0;border:0">
+        <span>応答待ち / ツール / エージェント</span>
+        <select id="led-conv-work-pattern" class="led-conv-pattern"></select>
+        <input type="color" id="led-conv-work-color" value="#2060ff" style="width:3.2rem;height:2rem;padding:0;border:0">
+        <span>応答中</span>
+        <select id="led-conv-talk-pattern" class="led-conv-pattern"></select>
+        <input type="color" id="led-conv-talk-color" value="#ff8000" style="width:3.2rem;height:2rem;padding:0;border:0">
+      </div>
     </div>
 
     <div id="camera-section" style="display:none">
@@ -1042,6 +1084,8 @@
         ダウンの場合はエラーになるので、上の「ローカル ファイル」を使ってください。
       </p>
       <div class="ota-row">
+        <select id="ota-release-channel" title="正式版以外 (alpha / beta / rc) も一覧に出す"
+                style="flex:0 0 6rem; padding:0.4rem; font-size:0.9rem"></select>
         <select id="ota-release-select"
                 style="flex:1; padding:0.4rem; font-family:monospace; font-size:0.9rem">
           <option value="">— tag 一覧を読込中 —</option>
@@ -1177,6 +1221,9 @@ function readJttsForm() {
   // `表示 | 読み` pair support shared with the BLE page (settings_common.js).
   const phrases = StackchanSettings.jttsPhrasesFromText($('jtts-phrases').value);
   if (phrases.length) obj.phrases = phrases;
+  if ($('jtts-phrase-order').value === 'sequential') obj.phrase_order = 'sequential';
+  const proxPhrases = StackchanSettings.jttsPhrasesFromText($('jtts-prox-phrases').value);
+  if (proxPhrases.length) obj.proximity_phrases = proxPhrases;
   return Object.keys(obj).length ? JSON.stringify(obj) : '';
 }
 
@@ -1195,6 +1242,9 @@ function applyJttsToForm(json) {
   if (Array.isArray(obj.phrases)) {
     $('jtts-phrases').value = StackchanSettings.jttsPhrasesToText(obj.phrases);
   }
+  $('jtts-phrase-order').value = obj.phrase_order === 'sequential' ? 'sequential' : 'random';
+  $('jtts-prox-phrases').value = Array.isArray(obj.proximity_phrases)
+      ? StackchanSettings.jttsPhrasesToText(obj.proximity_phrases) : '';
 }
 
 // --- Servo limits + range-setting calibration ---
@@ -1553,6 +1603,7 @@ function applyBoardGating(kind) {
   if (batToggle) batToggle.style.display = noBattery ? 'none' : '';
   const batHint = batToggle ? batToggle.nextElementSibling : null;
   if (batHint && batHint.tagName === 'P') batHint.style.display = noBattery ? 'none' : '';
+  StackchanSettings.proxSetVisible(cap ? !!cap.proximity : true);
   const boardEl = document.getElementById('dis-board');
   if (boardEl) {
     boardEl.textContent = (kind == null) ? '(unknown)'
@@ -1612,6 +1663,11 @@ async function refresh() {
       $('audio-output').value = String(s.audio_output);
     }
     $('barge-in-enabled').checked = !!s.barge_in_enabled; // default false if absent
+    if (typeof s.proximity_near === 'number') {
+      StackchanSettings.proxFillForm({ enabled: !!s.proximity_enabled, near: s.proximity_near,
+        far: s.proximity_far, hold_ms: s.proximity_hold_ms, cooldown_s: s.proximity_cooldown_s });
+      if (!s.proximity_available) StackchanSettings.proxSetVisible(false);
+    }
     $('rtp-enabled').checked = (s.rtp_audio_enabled !== false); // default on if absent
     $('jtts-idle-enabled').checked = (s.jtts_idle_enabled !== false); // default on if absent
     $('led-mouth-sync').checked = !!s.led_mouth_sync_enabled; // default off if absent
@@ -1619,6 +1675,8 @@ async function refresh() {
       $('lip-sync-mode').value = String(s.lip_sync_mode);
     }
     $('mic-lip-agc').checked = (s.mic_lip_agc_enabled !== false); // default true
+    $('mic-lip-vowel').checked = (s.mic_lip_vowel_enabled !== false); // default true
+    $('mic-lip-vowel-debug').checked = (s.mic_lip_vowel_debug === true);
     $('bat-gauge-enabled').checked = (s.battery_gauge_enabled !== false); // default on if absent
     $('startup-arpeggio-enabled').checked = (s.startup_arpeggio_enabled !== false); // default on if absent
     $('servo-enabled').checked = (s.servo_enabled !== false); // default on if absent
@@ -1662,6 +1720,9 @@ async function refresh() {
     }
     $('conv-headers').value = s.conv_extra_headers || '';
     $('conv-headers').dataset.initial = s.conv_extra_headers || '';
+    $('agent-url').value = s.agent_url || '';
+    $('agent-url').dataset.initial = s.agent_url || '';
+    $('agent-token').placeholder = s.has_agent_token ? '（設定済み / 変更しない場合は空欄）' : '（未設定）';
 
     setFlag('flag-ssid', !!s.ssid);
     setFlag('flag-pass', !!s.has_password);
@@ -1692,6 +1753,7 @@ async function refresh() {
     const staDown = !s.wifi_connected;
     $('btn-ota-release').disabled = staDown;
     $('ota-release-select').disabled = staDown;
+    $('ota-release-channel').disabled = staDown;
     const relNote = document.getElementById('ota-release-ap-note');
     if (relNote) relNote.hidden = !staDown;
     // Kick off a versions.json fetch in the background. The endpoint
@@ -1739,6 +1801,12 @@ async function apply() {
     await postText('/api/operation-mode', $('operation-mode').value);
     await postText('/api/audio-output', $('audio-output').value);
     await postText('/api/barge-in', $('barge-in-enabled').checked ? '1' : '0');
+    if (document.getElementById('prox-section') && document.getElementById('prox-section').style.display !== 'none') {
+      const pr = await fetch('/api/proximity', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(StackchanSettings.proxFormValues()) });
+      if (!pr.ok) throw new Error(`/api/proximity → ${pr.status}`);
+    }
     // Device name: only push when it actually changed (so leaving the field
     // untouched preserves the current value across saves).
     const devName = $('device-name').value;
@@ -1760,6 +1828,8 @@ async function apply() {
     await postText('/api/led-mouth-sync', ledMouthSync ? '1' : '0');
     await postText('/api/lip-sync-mode', $('lip-sync-mode').value);
     await postText('/api/mic-lip-agc', $('mic-lip-agc').checked ? '1' : '0');
+    await postText('/api/mic-lip-vowel', $('mic-lip-vowel').checked ? '1' : '0');
+    await postText('/api/mic-lip-vowel-debug', $('mic-lip-vowel-debug').checked ? '1' : '0');
     await postText('/api/battery-gauge', batGauge ? '1' : '0');
     await postText('/api/startup-arpeggio', startupArp ? '1' : '0');
     await postText('/api/servo-enabled', servoEn ? '1' : '0');
@@ -1805,6 +1875,14 @@ async function apply() {
     const convHeaders = $('conv-headers').value;
     if (convHeaders !== ($('conv-headers').dataset.initial ?? '')) {
       await postText('/api/conv-headers', convHeaders);                       log('追加 HTTP ヘッダ送信', 'ok');
+    }
+    const agentUrl = $('agent-url').value.trim();
+    if (agentUrl !== ($('agent-url').dataset.initial ?? '')) {
+      await postText('/api/agent-url', agentUrl);                             log('エージェント URL 送信', 'ok');
+    }
+    if ($('agent-token').value) {
+      await postText('/api/agent-token', $('agent-token').value);             log('エージェント トークン送信', 'ok');
+      $('agent-token').value = '';
     }
 
     await postText('/api/apply', '');
@@ -1889,32 +1967,61 @@ async function startOta() {
 // device-side proxy fetches versions.json from GitHub Pages via its own
 // STA link (works in AP mode too since the browser doesn't touch github
 // directly). Only runs on demand — silent if STA is down.
+//
+// Channels: the device proxies versions-all.json (`?all=1`), which lists
+// every channel with a `channel` field. The チャンネル dropdown filters it
+// (default 正式 = stable, remembered in localStorage). A device already on
+// a pre-release widens the default to its own channel so it can find the
+// next build of that channel.
 let releaseVersionsLoaded = false;
+let releaseVersionsAll = [];
+let releaseChannelTouched = false;
+StackchanSettings.populateChannelSelect($('ota-release-channel'), StackchanSettings.loadChannelPref());
+$('ota-release-channel').addEventListener('change', () => {
+  releaseChannelTouched = true;
+  StackchanSettings.saveChannelPref($('ota-release-channel').value);
+  renderReleaseVersions();
+});
+function renderReleaseVersions() {
+  const sel = $('ota-release-select');
+  const runningFw = $('dis-fw').textContent;
+  const arr = StackchanSettings.filterReleases(releaseVersionsAll, $('ota-release-channel').value);
+  sel.innerHTML = '';
+  if (arr.length === 0) {
+    sel.innerHTML = '<option value="">— このチャンネルにリリースはありません —</option>';
+    return;
+  }
+  arr.forEach((v, idx) => {
+    const opt = document.createElement('option');
+    opt.value = v.tag;
+    // Suffix the currently-running tag so the user can spot it.
+    const label = StackchanSettings.releaseLabel(v);
+    opt.textContent = (v.tag === runningFw) ? `${label}  (現在)` : label;
+    // Default to the newest tag that isn't the one we're already on.
+    if (idx === 0 && v.tag !== runningFw) opt.selected = true;
+    sel.appendChild(opt);
+  });
+  // Push the selected tag into the text input so 適用 works with one click.
+  if (sel.value) $('ota-release-tag').value = sel.value;
+}
 async function loadReleaseVersions() {
   if (releaseVersionsLoaded) return;
   const sel = $('ota-release-select');
   if (!sel) return;
   try {
-    const r = await fetch('/api/release/versions', { cache: 'no-store' });
+    const r = await fetch('/api/release/versions?all=1', { cache: 'no-store' });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const arr = await r.json();
     if (!Array.isArray(arr) || arr.length === 0) throw new Error('empty');
-    // Replace placeholder options.
-    sel.innerHTML = '';
-    const runningFw = $('dis-fw').textContent;
-    arr.forEach((v, idx) => {
-      const opt = document.createElement('option');
-      opt.value = v.tag;
-      // Suffix the currently-running tag so the user can spot it.
-      opt.textContent = (v.tag === runningFw) ? `${v.tag}  (現在)` : v.tag;
-      // Default to the newest tag that isn't the one we're already on.
-      if (idx === 0 && v.tag !== runningFw) opt.selected = true;
-      sel.appendChild(opt);
-    });
-    // Push the selected tag into the text input so 適用 works with one click.
-    if (sel.value) $('ota-release-tag').value = sel.value;
+    releaseVersionsAll = arr;
+    if (!releaseChannelTouched) {
+      const chSel = $('ota-release-channel');
+      chSel.value = StackchanSettings.widerChannel(
+        chSel.value, StackchanSettings.channelForFirmware($('dis-fw').textContent));
+    }
+    renderReleaseVersions();
     releaseVersionsLoaded = true;
-    log(`release tag ${arr.length} 件取得`, 'ok');
+    log(`release tag ${arr.length} 件取得 (表示 ${$('ota-release-select').options.length} 件)`, 'ok');
   } catch (e) {
     sel.innerHTML = '<option value="">— tag 取得失敗 (STA down?) —</option>';
     // Non-fatal — user can still manually type a tag.
@@ -2227,6 +2334,13 @@ const BADGE_FIELDS = {
   'jtts-idle-enabled':'jtts-idle-enabled', 'auth-password':'auth-password',
   'mcp-token':'mcp-token', 'system-prompt':'system-prompt', 'mic-lip-agc':'mic-lip-agc',
   'gemini-model':'gemini-model', 'gemini-voice':'gemini-voice',
+  'mic-lip-vowel':'mic-lip-vowel', 'mic-lip-vowel-debug':'mic-lip-vowel-debug',
+  'agent-url':'agent-url', 'agent-token':'agent-token',
+  'prox-enabled':'prox-enabled', 'prox-near':'prox-near', 'prox-far':'prox-far',
+  'prox-hold-ms':'prox-hold', 'prox-cooldown-s':'prox-cooldown',
+  'prox-gain':'prox-gain', 'prox-led-freq':'prox-led-freq', 'prox-led-duty':'prox-led-duty',
+  'prox-led-current':'prox-led-current', 'prox-pulses':'prox-pulses', 'prox-meas-rate':'prox-meas-rate',
+  'prox-offset':'prox-offset', 'led-conv-sync':'led-conv-sync',
 };
 async function stampRebootBadges() {
   let reboot;
@@ -2404,6 +2518,79 @@ $('jtts-say-text').addEventListener('keydown', (e) => {
 // section IDs (#jtts-section, #servo-section etc.) live inside their panels
 // so no JS wiring needs to be touched.
 StackchanSettings.setupTabs('stackchan.settings.wifi.activeTab');
+
+// ===== Conversation-status LED feedback (/api/led-conv) =====================
+(function ledConvSetup() {
+  const PATTERNS = [[0,'通常どおり'],[1,'点灯'],[2,'呼吸 (速)'],[3,'回転'],[4,'点滅'],[5,'口の動きに連動']];
+  const GROUPS = ['listen','work','talk'];
+  for (const g of GROUPS) {
+    const sel = $(`led-conv-${g}-pattern`);
+    for (const [v, label] of PATTERNS) {
+      const o = document.createElement('option'); o.value = String(v); o.textContent = label; sel.appendChild(o);
+    }
+  }
+  let loading = false;
+  async function load() {
+    try {
+      const r = await fetch('/api/led-conv', { cache: 'no-store' });
+      if (!r.ok) return;
+      const j = await r.json();
+      loading = true;
+      $('led-conv-sync').checked = !!j.enabled;
+      for (const g of GROUPS) {
+        if (!j[g]) continue;
+        $(`led-conv-${g}-pattern`).value = String(j[g].pattern);
+        $(`led-conv-${g}-color`).value = j[g].color;
+      }
+    } catch (e) { /* page works without it */ }
+    finally { loading = false; }
+  }
+  let timer = null;
+  function schedule() {
+    if (loading) return;
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      const body = { enabled: $('led-conv-sync').checked };
+      for (const g of GROUPS) {
+        body[g] = { pattern: parseInt($(`led-conv-${g}-pattern`).value, 10) || 0, color: $(`led-conv-${g}-color`).value };
+      }
+      try {
+        const r = await fetch('/api/led-conv', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                 body: JSON.stringify(body) });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        log('会話ステータスの LED 設定を適用', 'ok');
+      } catch (e) { log(`会話ステータスの LED 設定に失敗: ${e.message}`, 'err'); }
+    }, 200);
+  }
+  $('led-conv-sync').addEventListener('change', schedule);
+  for (const g of GROUPS) {
+    $(`led-conv-${g}-pattern`).addEventListener('change', schedule);
+    $(`led-conv-${g}-color`).addEventListener('input', schedule);
+  }
+  load();
+})();
+StackchanSettings.proxInsertSection(document.getElementById('prox-anchor'));
+StackchanSettings.proxLivePolling(async () => {
+  const r = await fetch('/api/proximity', { cache: 'no-store' });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return await r.json();
+});
+StackchanSettings.proxSetupApply(async (v) => {
+  const r = await fetch('/api/proximity', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                             body: JSON.stringify(v) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  log(`近接の閾値を適用 (near=${v.near} far=${v.far})`, 'ok');
+});
+StackchanSettings.proxSetupTuning(async (v) => {
+  const r = await fetch('/api/proximity', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                             body: JSON.stringify(v) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  log(`近接センサー調整を適用 (gain=${['x16','x32','x64'][v.gain]} LED=${[5,10,20,50,100][v.led_current]}mA pulses=${v.pulses} offset=${v.offset})`, 'ok');
+});
+// Seed the tuning form from the device once at load (status has only the thresholds).
+fetch('/api/proximity', { cache: 'no-store' }).then(r => r.ok ? r.json() : null)
+  .then(v => { if (v) { StackchanSettings.proxFillTuning(v); if (v.available) StackchanSettings.proxLiveStart(); } })
+  .catch(() => {});
 </script>
 </body>
 </html>

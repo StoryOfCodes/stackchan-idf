@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 
 #include "demo_loop.hpp"
+#include "utf8.hpp"
 
 #include <algorithm>
 #include <array>
@@ -74,6 +75,18 @@ constexpr const char* kTag = "stackchan";
 
     static app::Speech speech;
     speech.configure(jtts_config_json);
+    // say() blocks this task while it synthesises (audio already plays chunk by
+    // chunk), so the mouth is animated from Speech's own timer meanwhile.
+    speech.set_mouth_sink([g_state](const app::Speech::Mouth& m) {
+        g_state->face.mouth_open.store(m.open, std::memory_order_relaxed);
+        g_state->face.mouth_form.store(m.form, std::memory_order_relaxed);
+    });
+    // Balloon text follows the chunks: each chunk's part of the phrase goes up
+    // when that chunk starts sounding (same timer, so it also works while say()
+    // is blocked synthesising the later chunks).
+    speech.set_subtitle_sink([g_state](const std::string& text, std::uint32_t hold_ms) {
+        g_state->set_balloon_text(text, hold_ms);
+    });
 
     // LT timekeeper — ticked every loop iteration; speaks through the same
     // Speech instance (so the avatar's mouth moves) and publishes state for
@@ -103,6 +116,25 @@ constexpr const char* kTag = "stackchan";
         battery.begin();
     }
     std::uint32_t next_battery_ms = 0;
+
+    // Proximity (LTR-553 on the CoreS3 mainboard). Sampled at the chip's
+    // 100 ms period; the raw count is published to SharedState so the
+    // settings pages can show it live while thresholds are tuned. near/far
+    // is a hysteresis pair with a hold time on each edge (see
+    // DeviceConfig::proximity_*). Reaction on the near edge = happy face +
+    // a proximity phrase (or a plain balloon), throttled by a cooldown;
+    // the far edge restores the previous expression. No head wobble — that
+    // stays the nadenade signature.
+    stackchan::board::Ltr553Proximity* const g_prox = args.proximity;
+    std::uint32_t next_prox_ms = 0;
+    std::uint32_t prox_edge_since_ms = 0;   // first sample past the opposite threshold (0 = none)
+    std::uint32_t next_prox_react_ms = 0;   // cooldown gate
+    bool prox_near = false;
+    bool prox_expr_saved = false;
+    int prox_prev_expr = 0;
+    if (g_prox != nullptr) {
+        g_state->proximity.available.store(true, std::memory_order_relaxed);
+    }
 
     // Nadenade (head-petting) detection on the top-mounted Si12T sensor.
     //
@@ -353,6 +385,7 @@ constexpr const char* kTag = "stackchan";
         // bus) and don't touch mouth_open.
         if (audio_streaming) {
             if (speech.is_speaking()) speech.stop();
+            g_state->face.mouth_form.store(-1.0f, std::memory_order_relaxed);
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
@@ -365,9 +398,32 @@ constexpr const char* kTag = "stackchan";
         const bool allow_idle_demo = !conv_active || conv_idle;
         const bool allow_full_demo = !conv_active;
 
+        // Reminder set by the conversation's set_timer tool. Outside a
+        // conversation session speak it (same path as the LT timer); during
+        // one the speaker / mic belong to the conversation task, so show the
+        // balloon + a happy face and leave the voice alone.
+        {
+            std::string rem_display, rem_reading;
+            if (g_state->take_due_reminder(now_ms, rem_display, rem_reading)) {
+                ESP_LOGI(kTag, "reminder due: %s", rem_display.c_str());
+                g_state->face.expression.store(static_cast<int>(avatar::Expression::Happy),
+                                               std::memory_order_relaxed);
+                g_state->set_balloon_text(rem_display, /*hold_ms=*/6000);
+                if (allow_full_demo) {
+                    speech.stop();
+                    (void)speech.say(decode_utf8(rem_reading));
+                    next_speech_ms = std::max(next_speech_ms, now_ms + 8000);
+                } else {
+                    // Conversation owns the speaker: let the assistant say it.
+                    g_state->post_notice(rem_display);
+                }
+            }
+        }
+
         // While the conversation is thinking / speaking it owns the avatar —
         // stand down completely.
         if (!allow_idle_demo) {
+            g_state->face.mouth_form.store(-1.0f, std::memory_order_relaxed);
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
@@ -379,8 +435,11 @@ constexpr const char* kTag = "stackchan";
             // lip-sync task (main/mic_lip_sync_task.cpp), if active, owns
             // `mouth_open` without us overwriting it with 0 every tick.
             if (jtts_idle_enabled) {
-                // Mouth opens with the current speech envelope; closed while silent.
-                g_state->face.mouth_open.store(speech.current_mouth_open(), std::memory_order_relaxed);
+                // Mouth follows the vowel being spoken (or the speech envelope
+                // when the engine has no vowel timeline); closed while silent.
+                const auto mouth = speech.current_mouth();
+                g_state->face.mouth_open.store(mouth.open, std::memory_order_relaxed);
+                g_state->face.mouth_form.store(mouth.form, std::memory_order_relaxed);
 
                 // The "Wi-Fi: 切断中" balloon and the babble suppression below only
                 // make sense when the assistant actually needs the network — i.e.
@@ -401,25 +460,118 @@ constexpr const char* kTag = "stackchan";
                     next_speech_ms = now_ms + 1500;
                 }
 
-                // Kick off a new babble + balloon once the previous balloon is done
-                // (callback resets balloon_in_flight) AND audio is idle AND the
-                // random dwell time has elapsed. Suppressed while Wi-Fi is down so
-                // the disconnected balloon stays visible.
+                // Kick off a new babble once the previous balloon is gone AND audio
+                // is idle AND the random dwell time has elapsed. Suppressed while
+                // Wi-Fi is down so the disconnected balloon stays visible.
                 if (!wifi_warning_active &&
                     now_ms >= next_speech_ms &&
                     !speech.is_speaking() &&
-                    !balloon_in_flight.load(std::memory_order_acquire)) {
+                    !balloon_in_flight.load(std::memory_order_acquire) &&
+                    !g_state->balloon_visible()) {
                     // Speak a phrase and show ITS display text in the balloon —
-                    // babble() returns the display (発話内容) of the same phrase
-                    // it synthesises (発声内容), so screen and voice always match.
-                    const std::string display = speech.babble(esp_random());
-                    if (!display.empty()) {
-                        balloon_in_flight.store(true, std::memory_order_release);
-                        g_state->set_balloon_text(display, /*hold_ms=*/0, [] {
-                            balloon_in_flight.store(false, std::memory_order_release);
-                        });
-                    }
+                    // babble() speaks the reading (発声内容) of the same phrase
+                    // whose display text (発話内容) the subtitle sink above shows
+                    // chunk by chunk, in step with the sound (or all at once if
+                    // nothing could be synthesised), so screen and voice always match.
+                    (void)speech.babble(esp_random());
                     next_speech_ms = now_ms + rand_range_ms(kSpeechMinMs, kSpeechMaxMs);
+                }
+            } else {
+                // Someone else (mic lip-sync) owns the mouth: follow mouth_open.
+                g_state->face.mouth_form.store(-1.0f, std::memory_order_relaxed);
+            }
+        } else {
+            // Conversation is (idly) active and owns the mouth.
+            g_state->face.mouth_form.store(-1.0f, std::memory_order_relaxed);
+        }
+
+        // Proximity (LTR-553): re-program the front-end when the settings
+        // changed (調整モード), then sample, hysteresis + hold, react on edges.
+        if (g_prox != nullptr && g_state->proximity.sensor_dirty.exchange(false, std::memory_order_acq_rel)) {
+            auto& px = g_state->proximity;
+            stackchan::board::Ltr553Proximity::PsConfig pc;
+            pc.gain = px.gain.load(std::memory_order_relaxed);
+            pc.led_freq = px.led_freq.load(std::memory_order_relaxed);
+            pc.led_duty = px.led_duty.load(std::memory_order_relaxed);
+            pc.led_current = px.led_current.load(std::memory_order_relaxed);
+            pc.pulses = px.pulses.load(std::memory_order_relaxed);
+            pc.meas_rate = px.meas_rate.load(std::memory_order_relaxed);
+            pc.offset = px.offset.load(std::memory_order_relaxed);
+            (void)g_prox->configure(pc);
+            // A new configuration invalidates the hold timer; the near state
+            // is re-evaluated from fresh samples.
+            prox_edge_since_ms = 0;
+        }
+        if (g_prox != nullptr && now_ms >= next_prox_ms) {
+            next_prox_ms = now_ms + stackchan::board::Ltr553Proximity::kPsPeriodMs;
+            if (const auto r = g_prox->read_ps(); r) {
+                const std::uint16_t raw = r->saturated ? stackchan::board::Ltr553Proximity::kPsMax : r->raw;
+                g_state->proximity.raw.store(raw, std::memory_order_relaxed);
+                g_state->proximity.saturated.store(r->saturated, std::memory_order_relaxed);
+                auto& px = g_state->proximity;
+                const bool enabled = px.enabled.load(std::memory_order_relaxed);
+                // far must sit below near. If the user raised far past near
+                // (e.g. after a gain change lifted the idle reading), lift near
+                // along with it — raising far alone then still ends the near
+                // state, instead of far being silently clamped under near.
+                const std::uint16_t far_th = px.far_threshold.load(std::memory_order_relaxed);
+                const std::uint16_t near_th = std::max<std::uint16_t>(
+                    px.near_threshold.load(std::memory_order_relaxed),
+                    far_th < stackchan::board::Ltr553Proximity::kPsMax ? static_cast<std::uint16_t>(far_th + 1)
+                                                                        : far_th);
+                const std::uint32_t hold_ms = px.hold_ms.load(std::memory_order_relaxed);
+
+                const bool past = prox_near ? (raw < far_th) : (raw >= near_th);
+                if (!enabled) {
+                    prox_edge_since_ms = 0;
+                    if (prox_near) {
+                        prox_near = false;
+                        px.near.store(false, std::memory_order_relaxed);
+                    }
+                } else if (!past) {
+                    prox_edge_since_ms = 0;
+                } else if (prox_edge_since_ms == 0) {
+                    prox_edge_since_ms = now_ms ? now_ms : 1;
+                } else if (now_ms - prox_edge_since_ms >= hold_ms) {
+                    prox_edge_since_ms = 0;
+                    prox_near = !prox_near;
+                    px.near.store(prox_near, std::memory_order_relaxed);
+                    ESP_LOGI(kTag, "proximity: %s (ps=%u near>=%u far<%u)", prox_near ? "near" : "far",
+                             static_cast<unsigned>(raw), static_cast<unsigned>(near_th),
+                             static_cast<unsigned>(far_th));
+                    stackchan::wifi_config::mcp_events::publish_proximity(prox_near, raw);
+
+                    if (prox_near) {
+                        // React only while nobody else owns the avatar (no
+                        // conversation, no Wi-Fi warning) and outside the cooldown.
+                        if (allow_full_demo && !wifi_warning_active && now_ms >= next_prox_react_ms) {
+                            next_prox_react_ms =
+                                now_ms + 1000u * px.cooldown_s.load(std::memory_order_relaxed);
+                            speech.stop();
+                            prox_prev_expr = g_state->face.expression.load(std::memory_order_relaxed);
+                            prox_expr_saved = true;
+                            g_state->face.expression.store(static_cast<int>(avatar::Expression::Happy),
+                                                           std::memory_order_relaxed);
+                            // Phrase → its display text reaches the balloon via the
+                            // subtitle sink; no phrase configured → short balloon only.
+                            if (speech.speak_proximity(esp_random()).empty()) {
+                                balloon_in_flight.store(true, std::memory_order_release);
+                                g_state->set_balloon_text("なに？", /*hold_ms=*/1500, [] {
+                                    balloon_in_flight.store(false, std::memory_order_release);
+                                });
+                            }
+                            // Keep babble / random pose from stepping on the reaction.
+                            next_speech_ms = std::max(next_speech_ms, now_ms + 4000);
+                        }
+                    } else if (prox_expr_saved) {
+                        // Restore only if our happy face is still showing (the
+                        // expression cycle / nadenade may have moved on).
+                        prox_expr_saved = false;
+                        if (g_state->face.expression.load(std::memory_order_relaxed) ==
+                            static_cast<int>(avatar::Expression::Happy)) {
+                            g_state->face.expression.store(prox_prev_expr, std::memory_order_relaxed);
+                        }
+                    }
                 }
             }
         }
@@ -529,9 +681,14 @@ constexpr const char* kTag = "stackchan";
         }
 
         // Random yaw + pitch every 10–20 s. Suppressed when an external source
-        // (ESP-NOW remote) or the dance task owns the head.
-        if (!external_servo_control && !g_state->servo.dance_active.load(std::memory_order_relaxed) &&
-            now_ms >= next_pose_ms) {
+        // (ESP-NOW remote) or the dance task owns the head, and during a
+        // conversation session: the servo whine (~1 s, 2.7–4 kHz, near full
+        // scale on the CoreS3 mic) reads as speech to the server-side VAD,
+        // which then holds the user's turn open for 20–30 s and transcribes
+        // the noise as random words. In conversation the model moves the
+        // head itself via the set_head_pose tool.
+        if (!external_servo_control && !conv_active &&
+            !g_state->servo.dance_active.load(std::memory_order_relaxed) && now_ms >= next_pose_ms) {
             g_state->servo.target_yaw_deg.store(rand_in(kYawMinDeg, kYawMaxDeg), std::memory_order_relaxed);
             g_state->servo.target_pitch_deg.store(rand_in(kPitchMinDeg, kPitchMaxDeg), std::memory_order_relaxed);
             next_pose_ms = now_ms + rand_range_ms(kPoseMinMs, kPoseMaxMs);

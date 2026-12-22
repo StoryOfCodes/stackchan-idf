@@ -82,6 +82,10 @@ const char* conv_status_name(int s)
     case 5: return "yielded";
     case 6: return "reconnecting";
     case 7: return "error";
+    case 8: return "user_speaking";
+    case 9: return "thinking";
+    case 10: return "tool_running";
+    case 11: return "agent_waiting";
     default: return "unknown";
     }
 }
@@ -261,6 +265,16 @@ void publish_touch_stroke(std::string_view direction)
                                 static_cast<int>(direction.size()), direction.data());
     if (n > 0) {
         publish("touch", std::string_view{payload, static_cast<std::size_t>(n)});
+    }
+}
+
+void publish_proximity(bool near, std::uint16_t raw)
+{
+    char payload[48];
+    const int n = std::snprintf(payload, sizeof(payload), "\"near\":%s,\"raw\":%u",
+                                near ? "true" : "false", static_cast<unsigned>(raw));
+    if (n > 0) {
+        publish("proximity", std::string_view{payload, static_cast<std::size_t>(n)});
     }
 }
 

@@ -4,6 +4,7 @@ set(_main_priv_reqs
     scs_servo
     avatar
     conversation
+    lipsync_dsp
     config_service
     wifi_config_service
     jtts
@@ -23,6 +24,7 @@ set(_main_priv_reqs
     esp_http_server
     app_update
     lwip
+    esp_http_client
     espnow_poc
     espnow_remote
     flash_layout
@@ -46,6 +48,7 @@ set(_main_srcs
     "dance_storage.cpp"
     "dance_poc.cpp"
     "captive_portal.cpp"
+    "chunk_player.cpp"
     "demo_loop.cpp"
     "device_ui.cpp"
     "diag.cpp"
@@ -69,7 +72,7 @@ set(_main_srcs
     "wifi_sta.cpp"
 )
 if(CONFIG_STACKCHAN_CONVERSATION_ENABLED)
-    list(APPEND _main_srcs "conversation_task.cpp")
+    list(APPEND _main_srcs "conversation_task.cpp" "agent_tools.cpp" "agent_delegate.cpp")
 endif()
 if(CONFIG_STACKCHAN_AUDIO_STREAM_ENABLED)
     list(APPEND _main_srcs "audio_stream_sink.cpp")

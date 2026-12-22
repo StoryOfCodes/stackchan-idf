@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <deque>
 #include <mutex>
 #include <span>
 #include <string>
@@ -29,6 +30,12 @@ enum class ConvStatus : int {
     Yielded,      // handed off to BLE / Wi-Fi audio streaming
     Reconnecting, // recovering after a transport error
     Error,        // connect attempt failed
+    // Finer turn phases (appended so the integer values above stay stable for
+    // the MCP adapter). Shown by the top-right status overlay (render_task).
+    UserSpeaking, // server VAD saw speech start; mic audio still streaming
+    Thinking,     // speech stopped → waiting for the reply to begin
+    ToolRunning,  // a tool call from the model is executing on-device
+    AgentWaiting, // idle-listening while a delegated agent job (ask_agent) is outstanding
 };
 
 // A value guarded by a mutex with a lock-free version counter: the writer
@@ -76,6 +83,11 @@ public:
     // --- Avatar face (render_task reads every frame) -----------------------
     struct Face {
         std::atomic<float> mouth_open{0.0f};
+        // Mouth shape, 0 = wide .. 1 = narrow (avatar DSL `mouth_form`). Only
+        // the jtts vowel lip-sync (demo_loop) sets it; every other mouth_open
+        // producer (mic, conversation, audio stream) leaves it at -1 = "not
+        // set", which makes the face follow mouth_open like a level meter.
+        std::atomic<float> mouth_form{-1.0f};
         std::atomic<int> expression{static_cast<int>(stackchan::avatar::Expression::Neutral)};
         // External gaze target (Avatar::set_gaze inputs). Updated by the
         // touch-driven gaze-follow path in demo_loop; read by render_task
@@ -171,6 +183,16 @@ public:
     };
     Conversation conv;
 
+    // Set by app_main once the boot sounds (arpeggio + 16 kHz probe) have
+    // finished. CoreS3 shares I2S_NUM_1 between Mic and Speaker: if the
+    // conversation task starts the mic while the boot sounds are still
+    // playing, M5.Speaker's lazy begin() fights the mic driver for the
+    // controller and the mic delivers full-scale noise until the next
+    // Speaker/Mic swap (2026-10-15: "待受中のまま反応しない" — the model only
+    // woke up once the noise was mistaken for speech). Consumers that bring
+    // up the mic at boot wait for this.
+    std::atomic<bool> boot_sounds_done{false};
+
     // --- Battery (demo_loop samples the INA226; UI + services read) --------
     struct Battery {
         // Snapshot refreshed periodically by demo_loop (the only task that
@@ -220,6 +242,11 @@ public:
         // task rebases its dB window on the tracked ambient noise level;
         // when false, a fixed floor is used. Live — read every mic frame.
         std::atomic<bool> agc_enabled{true};
+        // Vowel-shaped mouth (formant analysis) vs plain loudness meter.
+        // Live — read every mic frame.
+        std::atomic<bool> vowel_enabled{true};
+        // Debug: show the detected vowel in the balloon. Live.
+        std::atomic<bool> vowel_debug{false};
     };
     MicLip mic_lip;
 
@@ -255,6 +282,16 @@ public:
         // mouth_sync_enabled is true. Seeded from cfg.lip_sync_mode at
         // boot; live-writable via BLE/HTTP (no reboot needed).
         std::atomic<std::uint8_t> lip_sync_mode{0};
+        // Conversation-status feedback (DeviceConfig::led_conv_*). led_task
+        // maps conv.status → one of three groups and, when that group's
+        // pattern is non-zero, overrides the base animation with it.
+        std::atomic<bool> conv_sync_enabled{true};
+        std::atomic<std::uint8_t> conv_listen_pattern{1};
+        std::atomic<std::uint32_t> conv_listen_color{0x0040FF40u};
+        std::atomic<std::uint8_t> conv_work_pattern{3};
+        std::atomic<std::uint32_t> conv_work_color{0x002060FFu};
+        std::atomic<std::uint8_t> conv_talk_pattern{5};
+        std::atomic<std::uint32_t> conv_talk_color{0x00FF8000u};
     };
     Led led;
 
@@ -269,6 +306,50 @@ public:
         std::atomic<std::int32_t> remaining_s{300}; // negative = overtime
     };
     Lt lt;
+
+    // --- Reminder (conversation tool set_timer → demo_loop announces) ------
+    // One slot. due_ms is esp_timer milliseconds (0 = none); the texts are
+    // read under the mutex by take_due_reminder(). Does not survive a reboot.
+    void set_reminder(std::uint32_t due_ms, std::string display, std::string reading)
+    {
+        std::lock_guard lock{reminder_mutex_};
+        reminder_display_ = std::move(display);
+        reminder_reading_ = std::move(reading);
+        reminder_due_ms_.store(due_ms ? due_ms : 1, std::memory_order_release);
+    }
+    // Returns true once when the reminder is due, handing over its texts.
+    bool take_due_reminder(std::uint32_t now_ms, std::string& display, std::string& reading)
+    {
+        const std::uint32_t due = reminder_due_ms_.load(std::memory_order_acquire);
+        if (due == 0 || static_cast<std::int32_t>(now_ms - due) < 0) return false;
+        std::lock_guard lock{reminder_mutex_};
+        if (reminder_due_ms_.exchange(0, std::memory_order_acq_rel) == 0) return false;
+        display = std::move(reminder_display_);
+        reading = std::move(reminder_reading_);
+        return true;
+    }
+    bool reminder_pending() const { return reminder_due_ms_.load(std::memory_order_relaxed) != 0; }
+
+    // --- Notices for the conversation session ------------------------------
+    // Short texts (LT timer warnings, due reminders) that something wants the
+    // robot to *say* while a conversation session owns the speaker. The
+    // conversation task drains them while idle and hands them to the model
+    // as a text turn so the reply comes out in the assistant's own voice;
+    // without a session the producer speaks through jtts itself instead.
+    void post_notice(std::string text)
+    {
+        std::lock_guard lock{notice_mutex_};
+        if (notices_.size() >= 4) notices_.pop_front();
+        notices_.push_back(std::move(text));
+    }
+    bool take_notice(std::string& out)
+    {
+        std::lock_guard lock{notice_mutex_};
+        if (notices_.empty()) return false;
+        out = std::move(notices_.front());
+        notices_.pop_front();
+        return true;
+    }
 
     // --- Cross-cutting coordination flags (top-level by design) ------------
 
@@ -319,13 +400,42 @@ public:
     // interrupt now that voice input is paused for the whole assistant turn.
     std::atomic<bool> barge_in_request{false};
 
+    // --- Proximity (LTR-553 on the CoreS3 mainboard) ------------------------
+    // Tunables mirror DeviceConfig::proximity_* (seeded at boot, updated live
+    // by the settings sinks). demo_loop samples the sensor every 100 ms and
+    // publishes raw / near so the settings pages can show a live reading
+    // while the user picks thresholds. available = sensor probed at boot.
+    struct {
+        std::atomic<bool> available{false};
+        std::atomic<bool> enabled{true};
+        std::atomic<std::uint16_t> near_threshold{335};
+        std::atomic<std::uint16_t> far_threshold{240};
+        std::atomic<std::uint16_t> hold_ms{200};
+        std::atomic<std::uint8_t> cooldown_s{10};
+        std::atomic<std::uint16_t> raw{0};
+        std::atomic<bool> near{false};
+        std::atomic<bool> saturated{false};
+        // Sensor front-end (調整モード): written by settings sinks / boot
+        // seeding, applied to the chip by demo_loop (the only In_I2C user)
+        // whenever sensor_dirty is set. Indices per Ltr553Proximity::PsConfig.
+        std::atomic<std::uint8_t> gain{2};
+        std::atomic<std::uint8_t> led_freq{3};
+        std::atomic<std::uint8_t> led_duty{3};
+        std::atomic<std::uint8_t> led_current{4};
+        std::atomic<std::uint8_t> pulses{15};
+        std::atomic<std::uint8_t> meas_rate{0};
+        std::atomic<std::uint16_t> offset{0};
+        std::atomic<bool> sensor_dirty{true};
+    } proximity;
+
     // --- Balloon (mutex + completion callback; render_task consumes) -------
 
     // Show `text` in the balloon.
-    //  - hold_ms: minimum on-screen time (0 = use avatar defaults — short
-    //    text holds a few seconds, long text plays one marquee pass).
+    //  - hold_ms: on-screen time (0 = use avatar defaults — fitting text holds
+    //    a few seconds, overflowing text scrolls once; with a value the scroll
+    //    is timed to reach the end of the text within it).
     //  - on_complete: invoked once when the balloon finishes (after hold or
-    //    after a marquee pass). Fired from the render task; the
+    //    after the scroll). Fired from the render task; the
     //    implementation must be cheap and thread-safe.
     void set_balloon_text(std::string_view text,
                           std::uint32_t hold_ms = 0,
@@ -350,16 +460,22 @@ public:
         balloon_visible_.store(false, std::memory_order_release);
     }
 
-    // Called by the render task when the avatar finishes displaying the
-    // current balloon. Hides the balloon and invokes the completion callback
-    // (if any) outside the lock.
-    void notify_balloon_complete()
+    // Called by the render task when the avatar finishes displaying a balloon.
+    // `version` is the balloon_version() of the balloon that finished (the one
+    // snapshot_balloon() returned when the render task applied it). If the
+    // balloon has been replaced or cleared since — e.g. the next chunk's
+    // subtitle was set while the previous one was timing out — the completion is
+    // stale and is ignored, so it can never hide the newer balloon. Otherwise
+    // hides the balloon and invokes the completion callback (if any) outside the
+    // lock.
+    void notify_balloon_complete(std::uint32_t version)
     {
         BalloonCompletionCallback cb;
         {
             std::lock_guard lock{balloon_mutex_};
-            if (!balloon_visible_.load(std::memory_order_relaxed)) {
-                return; // already cleared
+            if (!balloon_visible_.load(std::memory_order_relaxed) ||
+                balloon_version_.load(std::memory_order_relaxed) != version) {
+                return; // already cleared, or replaced by a newer balloon
             }
             balloon_text_.clear();
             balloon_hold_ms_ = 0;
@@ -384,12 +500,15 @@ public:
         return balloon_visible_.load(std::memory_order_acquire);
     }
 
-    // Copies the current text + hold time into the supplied outputs.
-    void snapshot_balloon(std::string& text_out, std::uint32_t& hold_ms_out) const
+    // Copies the current text + hold time + version into the supplied outputs
+    // (one consistent snapshot: all three are read under the lock). Pass the
+    // version back to notify_balloon_complete() when this balloon finishes.
+    void snapshot_balloon(std::string& text_out, std::uint32_t& hold_ms_out, std::uint32_t& version_out) const
     {
         std::lock_guard lock{balloon_mutex_};
         text_out = balloon_text_;
         hold_ms_out = balloon_hold_ms_;
+        version_out = balloon_version_.load(std::memory_order_relaxed);
     }
 
     // --- Versioned slots (VersionedValue facade — see the template above) --
@@ -452,6 +571,10 @@ public:
     AudioMetrics snapshot_audio_metrics() const { return audio_metrics_.snapshot(); }
 
 private:
+    mutable std::mutex reminder_mutex_;
+    std::string reminder_display_;
+    std::string reminder_reading_;
+    std::atomic<std::uint32_t> reminder_due_ms_{0};
     mutable std::mutex balloon_mutex_;
     std::string balloon_text_;
     std::uint32_t balloon_hold_ms_{0};
@@ -461,6 +584,8 @@ private:
 
     VersionedValue<std::string> face_config_;
     VersionedValue<std::string> lt_config_;
+    std::mutex notice_mutex_;
+    std::deque<std::string> notices_;
     VersionedValue<std::vector<std::uint8_t>> face_bytecode_;
     VersionedValue<AudioMetrics> audio_metrics_;
 };

@@ -69,13 +69,18 @@ while cond do ... end                   -- 無限ループ防止策は無し、�
 -- read-only コンテキスト変数 (ホストから注入):
 --   canvas_w canvas_h canvas_scale now_ms
 --   breath eye_open gaze_h gaze_v mouth_open    -- 0..1 / -1..1
+--   mouth_form                                    -- 0 (wide) .. 1 (narrow)。未設定時は mouth_open と同値
 --   expr                                          -- enum 0..5
 --   primary background secondary balloon_fg balloon_bg   -- RGB565
 --   eye_radius eye_off_x eye_off_y
 --   brow_off_x brow_off_y
 --   mouth_off_x mouth_off_y
 --   mouth_min_w mouth_max_w mouth_min_h mouth_max_h
---   eyebrows_visible
+--   eyebrows_visible cheeks_visible cheek_radius cheek_off_x cheek_off_y
+--   accessories                                   -- FaceTuning のアクセサリ ビットマスク (0..255)
+--   accessory_0 .. accessory_7                    -- 各スロットの 0/1 (設定 UI「アクセサリ 1〜8」、JSON "acc")
+--     同梱プリセットは accessory_0 を「首輪 (赤い帯) と鈴」に割り当てて画面下部に描く。
+--     他のスロットの意味は DSL 側で自由に決められる。
 
 -- エントリ ポイント (必須・引数なし)
 fn draw()
