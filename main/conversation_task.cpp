@@ -98,12 +98,10 @@ constexpr std::uint32_t kThinkingTimeoutMs = 15000;
 
 // Recover from a stuck "Speaking" (assistant playback drained but the
 // generationComplete / interrupted / turnComplete event never arrived,
-// so finish_speaking() can't fire on its own). Long enough to cover the
-// worst legitimate reply length we've seen, short enough to unstick the
-// avatar inside a single user-noticeable pause. See GitHub issue #2.
-// Long stories + refill pauses easily exceed 30 s; only a true hang should
-// trip this.
-constexpr std::uint32_t kSpeakingTimeoutMs = 180000;
+// so finish_speaking() can't fire on its own). Counts time WITHOUT progress
+// (no chunk received and nothing queued to the speaker), not total reply
+// length, so long replies are not cut off. See GitHub issues #2 and #11.
+constexpr std::uint32_t kSpeakingStallMs = 15000;
 
 // Local half-duplex state machine. Distinct from conv::ConversationState
 // (which tracks the protocol) because we hold "Speaking" until the speaker
@@ -611,15 +609,15 @@ private:
             }
             break;
         case Local::Speaking:
-            // Belt-and-braces timeout: if the assistant has been "speaking"
-            // for longer than any realistic reply, force the same path
+            // Belt-and-braces timeout: if the reply has made no progress for
+            // kSpeakingStallMs, force the same path
             // finish_speaking() would have taken once audio_complete_
             // flipped. Otherwise a missed generationComplete (e.g. Gemini
             // Live `interrupted` without the fall-through) leaves us stuck
             // here forever with mouth_open frozen at 0. See issue #2.
-            if (now_ms() - playback_start_ms_ > kSpeakingTimeoutMs) {
-                ESP_LOGW(kTag, "speaking timed out (%u ms), forcing finish",
-                         static_cast<unsigned>(now_ms() - playback_start_ms_));
+            if (now_ms() - last_progress_ms_ > kSpeakingStallMs) {
+                ESP_LOGW(kTag, "speaking stalled (no audio for %u ms), forcing finish",
+                         static_cast<unsigned>(now_ms() - last_progress_ms_));
                 (void)client_->cancel_response();
                 finish_speaking();
             } else {
@@ -686,6 +684,7 @@ private:
             M5.Speaker.playRaw(seg_buf_[seg_next_], n, speaker_sample_rate_, /*stereo=*/false,
                                /*repeat=*/1, kSpeakerChannel, /*stop_current_sound=*/false);
             seg_pos_ += n;
+            last_progress_ms_ = now_ms();
             seg_next_ = (seg_next_ + 1) % kSegmentBuffers;
             // Account for every chunk whose tail is now queued. A single
             // playRaw can flush multiple chunks if they arrived faster than
@@ -1037,7 +1036,7 @@ private:
         underruns_ = 0;
         gap_pauses_ = 0;
         stop_at_ = 0;
-        playback_start_ms_ = now_ms();
+        last_progress_ms_ = now_ms();
         playback_start_us_ = now_us();
         set_local(Local::Speaking);
         ESP_LOGI(kTag, "speaking (streaming)");
@@ -1241,6 +1240,7 @@ private:
                 }
                 assistant_pcm_.insert(assistant_pcm_.end(), ev.audio->begin(), ev.audio->end());
                 pending_chunks_.push_back({assistant_pcm_.size(), recv});
+                last_progress_ms_ = now_ms();
                 // Streaming: start playback as soon as the jitter buffer fills,
                 // rather than waiting for the whole reply.
                 if (local_ == Local::Thinking && assistant_pcm_.size() >= jitter_buffer_samples_) {
@@ -1568,7 +1568,7 @@ private:
     std::array<std::int16_t*, kSegmentBuffers> seg_buf_{}; // internal-RAM playback ring
     std::size_t seg_pos_{0};                           // next sample in assistant_pcm_ to play
     std::size_t seg_next_{0};                          // next ring slot to write
-    std::uint32_t playback_start_ms_{0};
+    std::uint32_t last_progress_ms_{0}; // last chunk received or segment queued while speaking
     std::int64_t playback_start_us_{0};
     std::string assistant_text_;
 
