@@ -70,6 +70,13 @@ constexpr int kSpeakerChannel = 0;
 // many micro-gaps into at most a few short pauses.
 constexpr std::uint32_t kJitterBufferMs = 1200;
 constexpr std::uint32_t kRebufferMs = 600;
+// Once this much of a reply has been played it is dropped from the buffer, so
+// memory use depends on the unplayed backlog and not on the reply length.
+// (Keeping whole replies ran out of PSRAM and aborted on long stories.)
+constexpr std::uint32_t kDropPlayedMs = 5000;
+constexpr std::uint32_t kKeepPlayedMs = 100; // update_mouth() looks back 16 ms
+// Buffer growth step when the backlog exceeds the initial reservation.
+constexpr std::uint32_t kPcmGrowMs = 10000;
 // Word-boundary pausing: when less than kLowWaterMs of unqueued reply audio
 // is left (and more is still streaming), look for a quiet gap between words
 // in it and stop queuing there, so the refill pause lands between words
@@ -652,6 +659,7 @@ private:
                 pending_chunks_.pop_front();
             }
         }
+        drop_played_audio();
 
         // Reached the chosen word gap: everything before it is queued, pause
         // here and refill.
@@ -680,6 +688,35 @@ private:
         } else {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
+    }
+
+    // Discard audio that has already been copied to the speaker ring and shift
+    // every index into assistant_pcm_ accordingly.
+    void drop_played_audio()
+    {
+        if (seg_pos_ < speaker_sample_rate_ * kDropPlayedMs / 1000u) return;
+        const std::size_t drop = seg_pos_ - speaker_sample_rate_ * kKeepPlayedMs / 1000u;
+        assistant_pcm_.erase(assistant_pcm_.begin(),
+                             assistant_pcm_.begin() + static_cast<std::ptrdiff_t>(drop));
+        seg_pos_ -= drop;
+        if (stop_at_ != 0) stop_at_ -= drop; // stop_at_ >= seg_pos_ > drop
+        for (auto& c : pending_chunks_) c.end_sample_offset -= drop; // all > seg_pos_
+        dropped_samples_ += drop;
+    }
+
+    // Make room for `extra` samples. Grows in fixed steps instead of the
+    // vector's doubling, and refuses instead of aborting when PSRAM is short.
+    bool ensure_pcm_room(std::size_t extra)
+    {
+        const std::size_t need = assistant_pcm_.size() + extra;
+        if (need <= assistant_pcm_.capacity()) return true;
+        const std::size_t target = need + speaker_sample_rate_ * kPcmGrowMs / 1000u;
+        if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) <
+            target * sizeof(std::int16_t) + 64 * 1024) {
+            return false;
+        }
+        assistant_pcm_.reserve(target);
+        return true;
     }
 
     // Returns the sample index in the middle of the LAST quiet gap (>= kGapMinMs)
@@ -770,6 +807,7 @@ private:
         M5.Mic.end();
         vTaskDelay(kI2sSettle);
         seg_pos_ = 0;
+        dropped_samples_ = 0;
         seg_next_ = 0;
         rebuffering_ = false;
         underruns_ = 0;
@@ -815,6 +853,9 @@ private:
 
     void finish_speaking()
     {
+        ESP_LOGI(kTag, "reply length %.1f s, buffer capacity %u KB",
+                 static_cast<double>(dropped_samples_ + seg_pos_) / speaker_sample_rate_,
+                 static_cast<unsigned>(assistant_pcm_.capacity() * sizeof(std::int16_t) / 1024));
         ESP_LOGI(kTag, "playback pauses this reply: between-words=%u  mid-word(underrun)=%u",
                  gap_pauses_, underruns_);
         M5.Speaker.end();
@@ -842,7 +883,7 @@ private:
                                             ? (now_us() - playback_start_us_)
                                             : 0;
         const double played_sps = elapsed_us > 0
-                                      ? static_cast<double>(seg_pos_) * 1.0e6 / static_cast<double>(elapsed_us)
+                                      ? static_cast<double>(dropped_samples_ + seg_pos_) * 1.0e6 / static_cast<double>(elapsed_us)
                                       : 0.0;
         ESP_LOGI(kTag,
                  "metrics(play): chunks=%u  recv_lag_us avg=%.0f min=%.0f max=%.0f  "
@@ -964,6 +1005,11 @@ private:
                 const std::int64_t recv = now_us();
                 if (ev.emit_us > 0) {
                     recv_lag_us_.record(static_cast<float>(recv - ev.emit_us));
+                }
+                if (!ensure_pcm_room(ev.audio->size())) {
+                    ESP_LOGW(kTag, "reply buffer full, dropping %u samples",
+                             static_cast<unsigned>(ev.audio->size()));
+                    break;
                 }
                 assistant_pcm_.insert(assistant_pcm_.end(), ev.audio->begin(), ev.audio->end());
                 pending_chunks_.push_back({assistant_pcm_.size(), recv});
@@ -1244,6 +1290,7 @@ private:
     unsigned underruns_{0};
     unsigned gap_pauses_{0};
     std::size_t stop_at_{0}; // 0 = no word-gap stop pending
+    std::size_t dropped_samples_{0}; // played samples already removed from assistant_pcm_
 
     Local local_{Local::Init};
     std::uint32_t thinking_since_ms_{0};
