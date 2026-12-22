@@ -59,6 +59,7 @@
 #include "servo_limits.hpp"
 #include "servo_task.hpp"
 #include "settings_sinks.hpp"
+#include "sleep_timer.hpp"
 #include "shared_state.hpp"
 #include "speech.hpp"
 #include "voice_db.hpp"
@@ -1208,6 +1209,8 @@ extern "C" void app_main()
     // LT timekeeper の残り時間を HTTP (GET /api/lt/status) から読めるようにする。
     // タイマー本体は demo_loop が回すので、ここは SharedState.lt の読み出しのみ。
     stackchan::wifi_config::set_lt_state_getter(&lt_state_view);
+
+    stackchan::app::sleep_timer::init(*g_state, cfg.sleep_after_min);
 
     stackchan::app::diag_heap("pre-demo_loop");
     stackchan::app::run_demo_loop({

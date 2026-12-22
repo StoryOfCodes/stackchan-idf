@@ -20,6 +20,7 @@ set(_main_priv_reqs
     esp_wifi
     esp_netif
     esp_event
+    esp_http_server
     app_update
     lwip
     espnow_poc
@@ -59,6 +60,7 @@ set(_main_srcs
     "servo_limits.cpp"
     "servo_task.cpp"
     "settings_sinks.cpp"
+    "sleep_timer.cpp"
     "speech.cpp"
     "voice_db.cpp"
     "hmm_voice.cpp"

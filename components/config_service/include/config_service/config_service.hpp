@@ -161,6 +161,8 @@ struct DeviceConfig {
     // mid-reply. Bigger = smoother but later start. Applied after reboot.
     std::uint16_t prebuffer_ms = 1200;
     std::uint16_t refill_ms = 600;
+    // AtomS3R: minutes without activity before deep sleep (0 = never).
+    std::uint16_t sleep_after_min = 5;
     // Extra HTTP headers attached to the conversation API's WebSocket upgrade
     // (all providers), e.g. a Cloudflare Access service token in front of a
     // proxied endpoint. Newline-separated "Name: value" lines. Settable over Wi-Fi.

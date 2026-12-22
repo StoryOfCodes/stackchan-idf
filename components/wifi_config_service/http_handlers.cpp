@@ -506,6 +506,7 @@ esp_err_t handle_status_get(httpd_req_t* req)
     body += "\"gemini_voice\":\"" + escape_json(cfg.gemini_voice) + "\",";
     body += "\"prebuffer_ms\":" + std::to_string(cfg.prebuffer_ms) + ",";
     body += "\"refill_ms\":" + std::to_string(cfg.refill_ms) + ",";
+    body += "\"sleep_after_min\":" + std::to_string(cfg.sleep_after_min) + ",";
     body += "\"conv_extra_headers\":\"" + escape_json(cfg.conv_extra_headers) + "\",";
     body += "\"battery_mv\":" + std::to_string(bat_mv) + ",";
     body += "\"battery_ma\":" + std::to_string(bat_ma) + ",";
