@@ -26,6 +26,7 @@
 #include "lt_timer.hpp"
 #include "screens.hpp"
 #include "settings_sinks.hpp"
+#include "sleep_timer.hpp"
 #include "speech.hpp"
 #include "wifi_sta.hpp"
 
@@ -170,6 +171,7 @@ constexpr const char* kTag = "stackchan";
 
         // Drive M5.update() so M5.Touch / M5.BtnPWR latch their state machines.
         M5.update();
+        app::sleep_timer::poll();
 
         const std::uint32_t now_ms = static_cast<std::uint32_t>(esp_timer_get_time() / 1000);
 
